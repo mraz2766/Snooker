@@ -115,7 +115,7 @@ export const SNOOKER_SPEC: TableSpec = {
   cueSpeedMax: 7.5,
   miscueLimit: 0.52,
   tableHeight: 0.86,
-  clothColor: '#13602a',
+  clothColor: '#255e35',
   clothDark: '#0d4a1f',
   baulkFromBottom: 0.737,
   dRadius: 0.292,

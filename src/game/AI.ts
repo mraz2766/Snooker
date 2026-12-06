@@ -1,4 +1,4 @@
-import { predictShot } from '../physics/predict';
+import { SnookerRules } from '../rules/snooker';
 import type { Simulator, StrikeParams } from '../physics/Simulator';
 import { cueSpeedFromPower, type TableSpec } from '../physics/specs';
 import { summarise, type Outcome, type RulesEngine } from '../rules/types';
@@ -172,7 +172,7 @@ export class AIPlayer {
       const fx = sim.table.HL / 2;
       let apex = sim.balls[1];
       for (const b of sim.balls) if (b.id !== 0 && b.state === 'table' && Math.hypot(b.x - fx, b.z) < Math.hypot(apex.x - fx, apex.z)) apex = b;
-      const one = apex;
+      const one = ctx.spec.mode === 'nineball' ? sim.balls[1] : apex;
       return {
         yaw: Math.atan2(one.z - cb.z, one.x - cb.x),
         power: 0.93,
@@ -186,7 +186,7 @@ export class AIPlayer {
       };
     }
 
-    const evaluate = (yaw: number, power: number, side: number, height: number, call = -1): Eval => {
+    function* evaluate(yaw: number, power: number, side: number, height: number): Generator<void, Eval, void> {
       const elev = ctx.minElev(sim, yaw, height);
       const params: StrikeParams = {
         dirX: Math.cos(yaw),
@@ -196,23 +196,30 @@ export class AIPlayer {
         height,
         elevation: elev * DEG,
       };
-      const pred = predictShot(sim, params, 9);
+      const result = sim.clone();
+      result.strike(params);
+      // Only the final layout and events are scored. Yield inside long candidates
+      // so a hard break cannot occupy a whole render frame.
+      for (let i = 0; i < 2160 && !result.settled; i++) {
+        result.advance(1 / 240);
+        if (i % 32 === 31) yield;
+      }
       const rules = ctx.cloneRules();
-      // Chinese 8-ball: the pocket the computer calls for the 8 is the one it is aiming at
-      if ('called' in rules) (rules as { called: number }).called = call;
-      const summary = summarise(pred.events);
-      const out: Outcome = rules.evaluate(pred.sim, summary);
-      for (const id of out.respot) rules.respot(pred.sim, id);
-      rules.sync(pred.sim);
+      if (rules instanceof SnookerRules && rules.phase === 'colour' && rules.nominated < 0)
+        rules.nominated = rules.aimedColour(sim, params.dirX, params.dirZ);
+      const summary = summarise(result.events);
+      const out: Outcome = rules.evaluate(result, summary);
+      for (const id of out.respot) rules.respot(result, id);
+      rules.sync(result);
       if (out.frameOver) return { score: out.winner === me ? 10000 : -10000, potted: out.winner === me };
       let score = 0;
       if (out.foul) score -= 80 + out.foulPoints * 10;
-      const fc = pred.sim.balls[0];
+      const fc = result.balls[0];
       if (out.continueTurn) {
         score += 120 + out.pointsScored * 7;
         if (fc.state === 'table') {
-          const next = pred.sim.balls.filter((b) => b.id !== 0 && b.state === 'table' && rules.isLegalFirst(b.id)).map((b) => b.id);
-          const opts = potOptions(pred.sim, fc.x, fc.z, next);
+          const next = result.balls.filter((b) => b.id !== 0 && b.state === 'table' && rules.isLegalFirst(b.id)).map((b) => b.id);
+          const opts = potOptions(result, fc.x, fc.z, next);
           // reward the best follow-up pot and, in snooker, a valuable one
           let best = 0;
           for (const o of opts.slice(0, 6)) best = Math.max(best, o.ease * (1 + 0.06 * rules.balls[o.target].value));
@@ -222,12 +229,12 @@ export class AIPlayer {
       }
       if (!out.foul && fc.state === 'table') {
         // safety quality: how good is the opponent's best pot from here?
-        const oppTargets = pred.sim.balls.filter((b) => b.id !== 0 && b.state === 'table' && rules.isLegalFirst(b.id)).map((b) => b.id);
-        const opts = potOptions(pred.sim, fc.x, fc.z, oppTargets);
+        const oppTargets = result.balls.filter((b) => b.id !== 0 && b.state === 'table' && rules.isLegalFirst(b.id)).map((b) => b.id);
+        const opts = potOptions(result, fc.x, fc.z, oppTargets);
         const threat = opts.length ? Math.min(1, opts[0].ease * 2.2) : 0;
         score += 30 - 90 * threat;
         // snookered: no legal ball directly hittable
-        const visible = oppTargets.some((id) => clearPath(pred.sim, fc.x, fc.z, pred.sim.balls[id].x, pred.sim.balls[id].z, [0, id]));
+        const visible = oppTargets.some((id) => clearPath(result, fc.x, fc.z, result.balls[id].x, result.balls[id].z, [0, id]));
         if (!visible) score += 35;
       }
       return { score, potted: false };
@@ -247,7 +254,7 @@ export class AIPlayer {
         for (const pm of [1, 1.45]) {
           const power = Math.min(0.95, base * pm);
           const plan = { yaw: o.yaw, power, side: 0, height, kind: 'pot' as const, target: o.target, pocket: o.pocket };
-          const e = evaluate(o.yaw, power, 0, height, o.pocket);
+          const e = yield* evaluate(o.yaw, power, 0, height);
           potResults.push({ plan, e });
           consider(plan, e);
           yield;
@@ -260,7 +267,7 @@ export class AIPlayer {
       for (const r of misses) {
         for (const d of [-0.5, -0.25, -0.12, 0.12, 0.25, 0.5]) {
           const yaw = r.plan.yaw + d * DEG;
-          const e = evaluate(yaw, r.plan.power, 0, r.plan.height, r.plan.pocket);
+          const e = yield* evaluate(yaw, r.plan.power, 0, r.plan.height);
           consider({ ...r.plan, yaw }, e);
           yield;
         }
@@ -292,7 +299,7 @@ export class AIPlayer {
         const yaw = Math.atan2(pz - cb.z, px - cb.x);
         for (const power of [0.2, 0.34, 0.5]) {
           const plan = { yaw, power, side: 0, height: -0.05, kind: 'safety' as const, target: id, pocket: -1 };
-          consider(plan, evaluate(yaw, power, 0, -0.05));
+          consider(plan, yield* evaluate(yaw, power, 0, -0.05));
           yield;
         }
       }

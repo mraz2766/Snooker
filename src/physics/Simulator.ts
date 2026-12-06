@@ -68,9 +68,13 @@ export class Ball {
 
 export type SimEvent =
   | { type: 'ball'; t: number; a: number; b: number; speed: number; x: number; z: number; ax: number; az: number; bx: number; bz: number }
-  | { type: 'cushion'; t: number; id: number; speed: number; x: number; z: number; jaw: boolean; pocket: number }
+  | { type: 'cushion'; frozen?: boolean; t: number; id: number; speed: number; x: number; z: number; jaw: boolean; pocket: number }
   | { type: 'pocket'; t: number; id: number; pocket: number; speed: number }
-  | { type: 'strike'; t: number; id: number; speed: number };
+  | { type: 'offTable'; t: number; id: number }
+  | { type: 'headString'; t: number; id: number; towardsHead: boolean }
+  | { type: 'touching'; t: number; id: number; away: boolean }
+  | { type: 'clearance'; t: number; obstacle: number }
+  | { type: 'strike'; t: number; id: number; speed: number; dirX?: number; underCentre?: boolean };
 
 export interface StrikeParams {
   /** Unit aim direction in the table plane. */
@@ -114,6 +118,7 @@ export class Simulator {
   balls: Ball[] = [];
   time = 0;
   events: SimEvent[] = [];
+  private frozenRails: number[] = [];
   /** Optional hook called at the exact moment of every collision (used for path recording). */
   onContact: ((ids: number[]) => void) | null = null;
   bagCounts: number[] = [0, 0, 0, 0, 0, 0];
@@ -150,12 +155,14 @@ export class Simulator {
       c.copyFrom(b);
       return c;
     });
+    s.frozenRails = this.frozenRails.slice();
     s.time = this.time;
     s.bagCounts = this.bagCounts.slice();
     return s;
   }
 
   copyStateFrom(o: Simulator): void {
+    this.frozenRails = o.frozenRails.slice();
     for (let i = 0; i < this.balls.length; i++) this.balls[i].copyFrom(o.balls[i]);
     this.bagCounts = o.bagCounts.slice();
   }
@@ -198,6 +205,7 @@ export class Simulator {
   /** Effective tip-to-ball strike with squirt and miscue. `rng` enables miscue randomness. */
   strike(p: StrikeParams, rng?: () => number): StrikeResult {
     const { R, m } = this.spec;
+    this.frozenRails = this.spec.mode === 'snooker' ? [] : this.balls.map(b => b.state === 'table' ? this.touchingRails(b) : 0);
     const cb = this.balls[0];
     const fx = p.dirX;
     const fz = p.dirZ;
@@ -272,7 +280,7 @@ export class Simulator {
     // an elevated cue drives the ball down into the slate, which throws it back up: a jump shot
     const vDown = (J * se) / m;
     const vUp = Math.min(JUMP_MAX, SLATE_E * vDown);
-    if (vUp > JUMP_MIN) {
+    if (this.spec.mode !== 'snooker' && vUp > JUMP_MIN) {
       cb.vy = vUp;
       cb.y = R + 1e-5;
       // friction at the slate during the bounce takes some of the forward speed
@@ -286,7 +294,15 @@ export class Simulator {
       }
     } else cb.vy = 0;
     const speed = Math.hypot(vx, vz);
-    this.events.push({ type: 'strike', t: this.time, id: 0, speed });
+    if (this.spec.mode === 'snooker') {
+      for (const b of this.balls) {
+        if (b.id === 0 || b.state !== 'table') continue;
+        const dx = b.x - cb.x, dz = b.z - cb.z;
+        if (dx * dx + dz * dz <= (2 * R + 1e-6) ** 2)
+          this.events.push({ type: 'touching', id: b.id, away: dx * vx + dz * vz <= 1e-9, t: this.time });
+      }
+    }
+    this.events.push({ type: 'strike', t: this.time, id: 0, speed, dirX: fx, underCentre: Py < 0 });
     return { vx, vz, speed, wx, wy, wz, squirtDeg: (yaw * 180) / Math.PI, miscue };
   }
 
@@ -322,18 +338,42 @@ export class Simulator {
 
   private substep(h: number): void {
     const R = this.spec.R;
+    const cue = this.balls[0];
+    const airborne = cue.state === 'table' && (cue.vy > 0 || cue.y > R + 1e-6);
+    const startX = cue.x, startZ = cue.z, startY = cue.y;
     for (const b of this.balls) {
       if (b.state === 'table' && b.moving) {
         if (b.y > R + 1e-6 || b.vy > 0) this.flight(b, h);
         else this.cloth(b, h);
+        const oldX = b.x;
         b.x += b.vx * h;
         b.z += b.vz * h;
+        const head = -this.table.HL / 2;
+        if (this.spec.mode !== 'snooker' && (oldX < head) !== (b.x < head))
+          this.events.push({ type: 'headString', t: this.time + (head - oldX) / b.vx, id: b.id, towardsHead: b.vx < 0 });
         this.integrateRotation(b, h);
       } else if (b.state === 'falling') {
         this.fall(b, h);
       }
     }
     this.time += h;
+    if (airborne) {
+      // Test the point of closest approach on this substep. A hop over bare cloth
+      // or alongside a ball has no clearance event. Use relative motion for both balls.
+      for (const b of this.balls) {
+        if (b.id === 0 || b.state !== 'table') continue;
+        const dx = cue.x - b.x, dz = cue.z - b.z;
+        const vx = cue.x - startX - b.vx * h, vz = cue.z - startZ - b.vz * h;
+        const travel2 = vx * vx + vz * vz;
+        const dot = dx * vx + dz * vz;
+        if (travel2 === 0 || dot < 0 || dot >= travel2) continue;
+        const back = dot / travel2;
+        const lateral2 = (dx - back * vx) ** 2 + (dz - back * vz) ** 2;
+        const dy = cue.y + back * (startY - cue.y) - b.y;
+        if (dy > 0 && lateral2 < 4 * R * R && lateral2 + dy * dy >= 4 * R * R)
+          this.events.push({ type: 'clearance', t: this.time - back * h, obstacle: b.id });
+      }
+    }
     // collisions (a few passes so momentum propagates through frozen clusters)
     for (let pass = 0; pass < 6; pass++) {
       let any = false;
@@ -359,6 +399,7 @@ export class Simulator {
     for (const b of this.balls) {
       if (b.state !== 'table' || !b.moving) continue;
       this.collideCushions(b, h);
+      if (this.frozenRails[b.id]) this.frozenRails[b.id] &= this.touchingRails(b);
       this.checkPocket(b);
     }
   }
@@ -467,18 +508,22 @@ export class Simulator {
     const R = this.spec.R;
     const m = this.spec.m;
     let dx = B.x - A.x;
+    let dy = B.y - A.y;
     let dz = B.z - A.z;
     const uvx = B.vx - A.vx;
+    const uvy = B.vy - A.vy;
     const uvz = B.vz - A.vz;
-    const du = dx * uvx + dz * uvz;
+    const du = dx * uvx + dy * uvy + dz * uvz;
     const D2 = 4 * R * R;
     if (du >= 0) {
       // overlapping but separating: just separate positionally
-      const d = Math.sqrt(dx * dx + dz * dz) || 1e-9;
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-9;
       const push = (2 * R - d) / 2 + 1e-7;
       if (push > 1e-6) {
         const nx = dx / d;
         const nz = dz / d;
+        A.y = Math.max(R, A.y - dy / d * push);
+        B.y = Math.max(R, B.y + dy / d * push);
         A.x -= nx * push;
         A.z -= nz * push;
         B.x += nx * push;
@@ -487,8 +532,8 @@ export class Simulator {
       return false;
     }
     // time of impact back-off
-    const uu = uvx * uvx + uvz * uvz;
-    const dd = dx * dx + dz * dz;
+    const uu = uvx * uvx + uvy * uvy + uvz * uvz;
+    const dd = dx * dx + dy * dy + dz * dz;
     let tb = 0;
     if (uu > 1e-12) {
       const disc = du * du - uu * (dd - D2);
@@ -499,12 +544,14 @@ export class Simulator {
     A.z -= A.vz * tb;
     B.x -= B.vx * tb;
     B.z -= B.vz * tb;
+    dy -= uvy * tb;
     dx = B.x - A.x;
     dz = B.z - A.z;
-    const d = Math.sqrt(dx * dx + dz * dz) || 1e-9;
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-9;
     const nx = dx / d;
     const nz = dz / d;
-    const vn = (A.vx - B.vx) * nx + (A.vz - B.vz) * nz; // approach speed (>0)
+    const ny = dy / d;
+    const vn = -uvx * nx - uvy * ny - uvz * nz; // approach speed (>0)
     if (vn <= 0) {
       A.x += A.vx * tb;
       A.z += A.vz * tb;
@@ -512,20 +559,22 @@ export class Simulator {
       B.z += B.vz * tb;
       return false;
     }
-    const Jn = ((1 + this.spec.eBall) * m * vn) / 2;
-    // contact-point velocities (3D). rA = R n, rB = -R n (n has no y component)
-    // w × r: (wy*rz - wz*ry, wz*rx - wx*rz, wx*ry - wy*rx) with ry=0
-    const cAx = A.vx + A.wy * (R * nz);
-    const cAy = A.wz * (R * nx) - A.wx * (R * nz);
-    const cAz = A.vz - A.wy * (R * nx);
-    const cBx = B.vx - B.wy * (R * nz);
-    const cBy = -(B.wz * (R * nx) - B.wx * (R * nz));
-    const cBz = B.vz + B.wy * (R * nx);
+    const airborne = A.y > R + 1e-6 || B.y > R + 1e-6 || A.vy !== 0 || B.vy !== 0;
+    // The slate supplies a reaction when the normal points down into a grounded ball.
+    const supported = (ny > 0 && A.y <= R && A.vy === 0) || (ny < 0 && B.y <= R && B.vy === 0);
+    const Jn = ((1 + this.spec.eBall) * m * vn) / (supported ? 2 - ny * ny : 2);
+    const cAx = A.vx + R * (A.wy * nz - A.wz * ny);
+    const cAy = A.vy + R * (A.wz * nx - A.wx * nz);
+    const cAz = A.vz + R * (A.wx * ny - A.wy * nx);
+    const cBx = B.vx - R * (B.wy * nz - B.wz * ny);
+    const cBy = B.vy - R * (B.wz * nx - B.wx * nz);
+    const cBz = B.vz - R * (B.wx * ny - B.wy * nx);
     let sx = cAx - cBx;
     let sy = cAy - cBy;
     let sz = cAz - cBz;
-    const sn = sx * nx + sz * nz;
+    const sn = sx * nx + sy * ny + sz * nz;
     sx -= sn * nx;
+    sy -= sn * ny;
     sz -= sn * nz;
     const s = Math.hypot(sx, sy, sz);
     let Jt = 0;
@@ -539,17 +588,23 @@ export class Simulator {
       ty = sy / s;
       tz = sz / s;
     }
-    // linear (in-plane)
+    if (airborne) {
+      const dv = (Jn * ny + Jt * ty) / m;
+      const ay = Math.max(R, A.y - A.vy * tb), by = Math.max(R, B.y - B.vy * tb);
+      A.vy = ay <= R ? Math.max(0, A.vy - dv) : A.vy - dv;
+      B.vy = by <= R ? Math.max(0, B.vy + dv) : B.vy + dv;
+      A.y = Math.max(R, ay + A.vy * tb);
+      B.y = Math.max(R, by + B.vy * tb);
+    }
     A.vx += (-Jn * nx - Jt * tx) / m;
     A.vz += (-Jn * nz - Jt * tz) / m;
     B.vx += (Jn * nx + Jt * tx) / m;
     B.vz += (Jn * nz + Jt * tz) / m;
     // angular: ΔwA = (rA × (−Jt t)) / I = −R Jt (n × t)/I, ΔwB = (rB × (Jt t))/I = same
     if (Jt > 0) {
-      // n × t with n=(nx,0,nz)
-      const crx = 0 * tz - nz * ty;
+      const crx = ny * tz - nz * ty;
       const cry = nz * tx - nx * tz;
-      const crz = nx * ty - 0 * tx;
+      const crz = nx * ty - ny * tx;
       const k = -R * Jt * this.invI;
       A.wx += k * crx;
       A.wy += k * cry;
@@ -582,9 +637,25 @@ export class Simulator {
     return true;
   }
 
+  private touchingRails(b: Ball): number {
+    const { HL, HW, segs, knuckles } = this.table;
+    const r = this.spec.R + 1e-6;
+    if (b.y - this.spec.R > this.spec.cushionTopH || (Math.abs(b.x) < HL - r && Math.abs(b.z) < HW - r)) return 0;
+    let rails = 0;
+    for (const s of segs) {
+      const dx = s.bx - s.ax, dz = s.bz - s.az;
+      const along = Math.max(0, Math.min(1, ((b.x - s.ax) * dx + (b.z - s.az) * dz) / (dx * dx + dz * dz)));
+      if ((b.x - s.ax - along * dx) ** 2 + (b.z - s.az - along * dz) ** 2 <= r * r) rails |= 1 << s.rail;
+    }
+    for (const k of knuckles)
+      if ((b.x - k.x) ** 2 + (b.z - k.z) ** 2 <= (r + k.r) ** 2) rails |= 1 << k.rail;
+    return rails;
+  }
+
   private collideCushions(b: Ball, h: number): void {
     const R = this.spec.R;
     const { HL, HW } = this.table;
+    if (b.y - R > this.spec.cushionTopH) return;
     // quick reject: far from all cushions
     if (Math.abs(b.x) < HL - R - 0.01 && Math.abs(b.z) < HW - R - 0.01) return;
     for (let iter = 0; iter < 2; iter++) {
@@ -592,6 +663,7 @@ export class Simulator {
       let bestPen = 0;
       let bnx = 0;
       let bnz = 0;
+      let rail = -1;
       let isJaw = false;
       let pocket = -1;
       const segs = this.table.segs;
@@ -613,6 +685,7 @@ export class Simulator {
           if (pen > bestPen) {
             bestPen = pen;
             best = i;
+            rail = s.rail;
             bnx = dx / d;
             bnz = dz / d;
             isJaw = s.jaw;
@@ -631,6 +704,7 @@ export class Simulator {
           if (pen > bestPen) {
             bestPen = pen;
             best = 1000;
+            rail = k.rail;
             bnx = dx / d;
             bnz = dz / d;
             isJaw = true;
@@ -652,7 +726,7 @@ export class Simulator {
       this.cushionImpulse(b, bnx, bnz);
       b.x += b.vx * tb;
       b.z += b.vz * tb;
-      this.events.push({ type: 'cushion', t: this.time - tb, id: b.id, speed: vn, x: b.x, z: b.z, jaw: isJaw, pocket });
+      this.events.push({ type: 'cushion', frozen: !!(this.frozenRails[b.id] & (1 << rail)), t: this.time - tb, id: b.id, speed: vn, x: b.x, z: b.z, jaw: isJaw, pocket });
       this.onContact?.([b.id]);
     }
   }
@@ -712,21 +786,11 @@ export class Simulator {
         return;
       }
     }
-    // safety net: escaped the cushion line
-    const lim = this.spec.cushionDepth + R;
-    if (Math.abs(b.x) > HL + lim || Math.abs(b.z) > HW + lim) {
-      let best = this.table.pockets[0];
-      let bd = Infinity;
-      for (const p of this.table.pockets) {
-        const d = (b.x - p.x) ** 2 + (b.z - p.z) ** 2;
-        if (d < bd) {
-          bd = d;
-          best = p;
-        }
-      }
-      b.x = best.x;
-      b.z = best.z;
-      this.capture(b, best);
+    const edge = this.spec.cushionDepth + this.spec.railW;
+    if (Math.abs(b.x) > HL + edge || Math.abs(b.z) > HW + edge) {
+      this.remove(b.id);
+      b.pocket = -1;
+      this.events.push({ type: 'offTable', t: this.time, id: b.id });
     }
   }
 

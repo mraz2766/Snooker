@@ -1,5 +1,6 @@
 import type { Simulator } from '../physics/Simulator';
 import type { BallInfo, Outcome, RulesEngine, ShotSummary } from './types';
+import { distinctRailBalls, spotOnLine } from './types';
 import { POOL_COLORS } from './nineball';
 import { t } from '../i18n';
 
@@ -8,16 +9,6 @@ export type Group = 'solid' | 'stripe';
 const SOLIDS = [1, 2, 3, 4, 5, 6, 7];
 const STRIPES = [9, 10, 11, 12, 13, 14, 15];
 
-/**
- * Chinese eight-ball (中式八球), following the CBSA rules in simplified form:
- * - break from behind the head string; a legal break pots a ball or drives ≥ 4 object balls to a
- *   cushion; the 8 potted on the break is re-spotted;
- * - the table is open after the break; the first ball legally potted decides the groups;
- * - each shot must first contact a ball of the shooter's group (any but the 8 on an open table, the
- *   8 once the group is cleared), and then pot a ball or send any ball to a cushion;
- * - a foul gives the opponent ball in hand anywhere;
- * - potting the 8 after clearing the group wins; potting it early or with a foul loses.
- */
 export class EightBallRules implements RulesEngine {
   readonly mode = 'eightball' as const;
   readonly balls: BallInfo[] = [];
@@ -28,10 +19,12 @@ export class EightBallRules implements RulesEngine {
   highBreak: [number, number] = [0, 0];
   frameNumber = 1;
   breakShot = true;
+  behindHead = false;
+  weakBreak = false;
+  breakCuePosition: { x: number; z: number } | null = null;
+  warnedBreak = false;
   /** group of player 0 / 1; null while the table is open */
   groups: [Group | null, Group | null] = [null, null];
-  /** pocket called for the 8-ball this shot (−1 = none); potting it anywhere else loses */
-  called = -1;
   /** remaining balls per group (kept in sync with the table) */
   left = { solid: 7, stripe: 7 };
   private footX = 0;
@@ -52,8 +45,9 @@ export class EightBallRules implements RulesEngine {
     this.footX = HL / 2;
     this.headX = -HL / 2;
     this.breakShot = true;
+    this.behindHead = this.weakBreak = this.warnedBreak = false;
+    this.breakCuePosition = null;
     this.groups = [null, null];
-    this.called = -1;
     sim.createBalls(16);
     // triangle, apex on the foot spot, 8 in the middle of row 3, a solid and a stripe in the back corners
     let seed = this.frameNumber * 7919 + 104729;
@@ -107,11 +101,6 @@ export class EightBallRules implements RulesEngine {
     return this.left[g] === 0 ? 'eight' : g;
   }
 
-  /** Is the shooter on the 8 (and so must call its pocket)? */
-  onEight(): boolean {
-    return !this.breakShot && this.onFor(this.player) === 'eight';
-  }
-
   targetLabel(): string {
     const on = this.onFor(this.player);
     if (this.breakShot) return t('e.break');
@@ -135,6 +124,7 @@ export class EightBallRules implements RulesEngine {
   }
 
   isLegalFirst(id: number): boolean {
+    if (id < 1 || id > 15) return false;
     if (this.breakShot) return true;
     const on = this.onFor(this.player);
     if (on === null) return id !== 8;
@@ -142,13 +132,21 @@ export class EightBallRules implements RulesEngine {
     return this.groupOf(id) === on;
   }
 
-  ballInHandZone(): 'anywhere' {
-    return 'anywhere';
+  ballInHandZone(): 'head' | 'anywhere' {
+    return this.breakShot || this.behindHead ? 'head' : 'anywhere';
   }
 
   canPlaceCue(sim: Simulator, x: number, z: number): boolean {
-    if (this.breakShot && x > this.headX) return false;
+    if (this.ballInHandZone() === 'head' && x >= this.headX) return false;
     return sim.isFree(x, z, 0);
+  }
+
+  kitchenTargets(sim: Simulator): number[] {
+    if (!this.behindHead) return [];
+    const legal = sim.balls.filter(b => b.state === 'table' && b.id !== 0 && this.isLegalFirst(b.id));
+    if (!legal.length || legal.some(b => b.x >= this.headX)) return [];
+    const nearest = Math.max(...legal.map(b => b.x));
+    return legal.filter(b => nearest - b.x < 1e-7).map(b => b.id);
   }
 
   statusLine(): string {
@@ -166,10 +164,11 @@ export class EightBallRules implements RulesEngine {
   evaluate(sim: Simulator, shot: ShotSummary): Outcome {
     const p = this.player;
     const opp = 1 - p;
+    this.breakCuePosition = null;
+    this.weakBreak = false;
     const wasBreak = this.breakShot;
     const onBefore = this.onFor(p);
-    const called = this.called;
-    this.called = -1;
+    const first = shot.simultaneous?.find(id => this.isLegalFirst(id)) ?? shot.firstHit;
     this.breakShot = false;
     let foul = false;
     const reasons: string[] = [];
@@ -177,7 +176,7 @@ export class EightBallRules implements RulesEngine {
       foul = true;
       reasons.push(t('n.noContact'));
     } else if (!wasBreak) {
-      const fh = shot.firstHit;
+      const fh = first!;
       const ok = onBefore === null ? fh !== 8 : onBefore === 'eight' ? fh === 8 : this.groupOf(fh) === onBefore;
       if (!ok) {
         foul = true;
@@ -188,11 +187,34 @@ export class EightBallRules implements RulesEngine {
       foul = true;
       reasons.push(t('n.scratch'));
     }
-    if (wasBreak && !foul && shot.potted.length === 0) {
-      const railed = new Set<number>();
-      for (const e of shot.events) if (e.type === 'cushion' && e.id !== 0) railed.add(e.id);
-      if (railed.size < 4) {
+    const off = shot.events.flatMap(e => e.type === 'offTable' ? [e.id] : []);
+    if (off.length) {
+      foul = true;
+      reasons.push(t('rules.offTable'));
+    }
+    if (wasBreak && shot.potted.includes(8)) {
+      foul = true;
+      reasons.push(t('e.blackBreak'));
+      const cue = sim.balls[0];
+      if (!shot.cuePotted && !off.includes(0) && cue.state === 'table') this.breakCuePosition = { x: cue.x, z: cue.z };
+    }
+    const strike = shot.events.find(e => e.type === 'strike');
+    if (strike?.underCentre && shot.events.some(e => e.type === 'clearance')) {
+      foul = true;
+      reasons.push(t('e.lowJump'));
+    }
+    if (this.behindHead && shot.firstHit !== null) {
+      const contact = shot.events.find(e => e.type === 'ball' && (e.a === 0 || e.b === 0));
+      if ((strike?.dirX !== undefined && strike.dirX <= 0) || (contact?.type === 'ball' && (contact.a === 0 ? contact.bx : contact.ax) < this.headX &&
+          !shot.events.some(e => e.type === 'headString' && e.id === 0 && !e.towardsHead && e.t <= contact.t))) {
         foul = true;
+        reasons.push(t('e.kitchen'));
+      }
+    }
+    if (wasBreak && !shot.potted.length && !shot.cuePotted && !off.length) {
+      if (distinctRailBalls(shot) < 4) {
+        foul = true;
+        this.weakBreak = true;
         reasons.push(t('e.weakBreak'));
       }
     } else if (!wasBreak && !foul && shot.potted.length === 0 && !shot.cushionAfterContact) {
@@ -200,14 +222,12 @@ export class EightBallRules implements RulesEngine {
       reasons.push(t('n.noRail'));
     }
 
-    const eight = shot.potted.includes(8);
+    this.behindHead = wasBreak && foul && !this.weakBreak;
+    const eight = shot.potted.includes(8) || off.includes(8);
     const respot: number[] = [];
     // ---- the 8-ball decides the frame (except on the break, where it is re-spotted)
-    if (eight && !wasBreak) {
-      let eightPocket = -1;
-      for (const e of shot.events) if (e.type === 'pocket' && e.id === 8) eightPocket = e.pocket;
-      const wrongPocket = !foul && onBefore === 'eight' && eightPocket !== called;
-      const legalWin = !foul && onBefore === 'eight' && !wrongPocket;
+    if (off.includes(8) || (eight && !wasBreak) || (this.warnedBreak && this.weakBreak)) {
+      const legalWin = !foul && onBefore === 'eight';
       const winner = legalWin ? p : opp;
       this.frames[winner]++;
       this.sync(sim);
@@ -215,7 +235,7 @@ export class EightBallRules implements RulesEngine {
         foul: !legalWin,
         foulPoints: 0,
         message: t('n.winsRack', { p: this.nameOf(winner) }),
-        detail: legalWin ? t('e.eightIn') : foul ? t('e.eightFoul') : wrongPocket ? t('e.eightWrongPocket') : t('e.eightEarly'),
+        detail: this.warnedBreak && this.weakBreak ? t('e.repeatWeak') : legalWin ? t('e.eightIn') : foul ? t('e.eightFoul') : t('e.eightEarly'),
         continueTurn: false,
         ballInHand: 'none',
         respot,
@@ -224,13 +244,15 @@ export class EightBallRules implements RulesEngine {
         pointsScored: 0,
       };
     }
+    this.warnedBreak = false;
     if (eight) respot.push(8);
 
     // ---- groups are decided by the first legally potted ball after the break
     const pottedGroups = shot.potted.map((id) => this.groupOf(id)).filter((g): g is Group => g !== null);
+    const firstGroup = this.groupOf(first ?? 0);
     let assignedNow = false;
-    if (!foul && !wasBreak && this.groups[p] === null && pottedGroups.length) {
-      const g = pottedGroups[0];
+    if (!foul && !wasBreak && this.groups[p] === null && firstGroup && pottedGroups.includes(firstGroup)) {
+      const g = firstGroup;
       assignedNow = true;
       this.groups[p] = g;
       this.groups[opp] = g === 'solid' ? 'stripe' : 'solid';
@@ -241,7 +263,7 @@ export class EightBallRules implements RulesEngine {
     let detail: string;
     let continueTurn = false;
     const own = this.groups[p];
-    const pottedOwn = own ? pottedGroups.filter((g) => g === own).length : pottedGroups.length;
+    const pottedOwn = own ? pottedGroups.filter((g) => g === own).length : (wasBreak ? pottedGroups.length : 0);
     if (foul) {
       message = t('n.foul');
       detail = reasons.join(' · ');
@@ -270,20 +292,15 @@ export class EightBallRules implements RulesEngine {
       message,
       detail,
       continueTurn,
-      ballInHand: foul ? 'anywhere' : 'none',
+      ballInHand: foul ? this.ballInHandZone() : 'none',
       respot,
       frameOver: false,
       winner: -1,
-      pointsScored: pottedOwn,
+      pointsScored: continueTurn ? pottedOwn : 0,
     };
   }
 
   respot(sim: Simulator, id: number): void {
-    for (let d = 0; d < 1.5; d += 0.001) {
-      if (sim.isFree(this.footX + d, 0, id)) {
-        sim.place(id, this.footX + d, 0);
-        return;
-      }
-    }
+    spotOnLine(sim, id, this.footX, 0);
   }
 }

@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import type { TableSpec } from '../physics/specs';
 import type { TableGeom, Vec2 } from '../physics/table';
-import { makeBedTexture, makeNet, makeWood } from './textures';
+import { makeBedTexture, makeBlob, makeLeatherGrain, makeNet, makeWood } from './textures';
 import { makeFelt } from './felt';
+import { makePocketNet } from './PocketNet';
 
 /**
  * Procedural, dimensionally exact table model built from the same geometry the physics uses:
@@ -44,7 +45,7 @@ export class TableModel {
       extent = Math.max(extent, Math.abs(p.x) - HL + p.r + 0.012, Math.abs(p.z) - HW + p.r + 0.012);
     }
     const bedTex = makeBedTexture(spec, geom, extent, maxAniso);
-    const sheenCol = new THREE.Color(spec.clothColor).lerp(new THREE.Color(0xe8f2e0), 0.18);
+    const sheenCol = new THREE.Color(spec.clothColor).lerp(new THREE.Color(0xe8f2e0), spec.mode === 'snooker' ? 0.06 : 0.18);
     const bedMat = makeFelt(
       new THREE.MeshPhysicalMaterial({
         map: bedTex.map,
@@ -59,13 +60,13 @@ export class TableModel {
       new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(spec.clothColor),
         roughness: 0.9,
-        sheen: 1,
+        sheen: 0.65,
         sheenRoughness: 0.4,
         sheenColor: sheenCol,
         envMapIntensity: 0.6,
         side: THREE.DoubleSide,
       }),
-      { contrast: 1.1, nap: 0 },
+      { contrast: 0.66, nap: 0 },
     );
     const throatMat = new THREE.MeshStandardMaterial({ color: new THREE.Color(spec.clothDark).multiplyScalar(0.55), roughness: 1 });
     // rail finish per discipline: polished mahogany (snooker), dark walnut satin (Chinese 8-ball),
@@ -77,24 +78,29 @@ export class TableModel {
     };
     const [w0, w1, w2, w3] = woods[spec.mode];
     const woodTex = makeWood(w0, w1, 4, maxAniso);
-    woodTex.repeat.set(0.9, 4);
+    woodTex.repeat.set(1, 1);
     const railMat = new THREE.MeshPhysicalMaterial({
       map: woodTex,
-      roughness: spec.mode === 'eightball' ? 0.5 : 0.42,
+      roughness: spec.mode === 'eightball' ? 0.44 : 0.31,
       // thin satin coat: a mirror coat reflects the overhead softboxes and bleaches the wood
-      clearcoat: 0.2,
-      clearcoatRoughness: 0.35,
-      envMapIntensity: 0.35,
+      clearcoat: 0.42,
+      clearcoatRoughness: 0.22,
+      envMapIntensity: 0.65,
     });
     const darkWoodTex = makeWood(w2, w3, 9, maxAniso);
     darkWoodTex.repeat.set(1.5, 2);
     const bodyMat = new THREE.MeshPhysicalMaterial({ map: darkWoodTex, roughness: 0.5, clearcoat: 0.25, clearcoatRoughness: 0.3, envMapIntensity: 0.4 });
-    const leatherMat = new THREE.MeshPhysicalMaterial({ color: 0x24170f, roughness: 0.6, clearcoat: 0.35, clearcoatRoughness: 0.45, sheen: 0.3, sheenColor: new THREE.Color(0x6a4a30), side: THREE.DoubleSide });
+    const grain = makeLeatherGrain();
+    const leatherMat = new THREE.MeshPhysicalMaterial({
+      color: spec.mode === 'snooker' ? 0x855936 : 0x4d3021, roughness: 0.86,
+      roughnessMap: grain, bumpMap: grain, bumpScale: 0.0004,
+      clearcoat: 0.14, clearcoatRoughness: 0.52, side: THREE.DoubleSide,
+    });
+    this.disposables.push(grain);
     // moulded black pocket liners of a Chinese 8-ball table
-    const linerMat = new THREE.MeshPhysicalMaterial({ color: 0x111113, roughness: 0.42, clearcoat: 0.5, clearcoatRoughness: 0.3, side: THREE.DoubleSide });
+    const linerMat = new THREE.MeshPhysicalMaterial({ color: 0x111113, roughness: 0.5, clearcoat: 0.5, clearcoatRoughness: 0.3, side: THREE.DoubleSide });
     const brassMat = new THREE.MeshStandardMaterial({ color: 0xc9a24a, metalness: 1, roughness: 0.28 });
-    const slateMat = new THREE.MeshStandardMaterial({ color: 0x2a2c2e, roughness: 0.9 });
-    this.disposables.push(linerMat, bedTex.map, woodTex, darkWoodTex, bedMat, cushionMat, throatMat, railMat, bodyMat, leatherMat, brassMat, slateMat);
+    this.disposables.push(linerMat, bedTex.map, woodTex, darkWoodTex, bedMat, cushionMat, throatMat, railMat, bodyMat, leatherMat, brassMat);
 
     // ---------- bed (cloth over slate, with real drop holes) ----------
     const bedShape = new THREE.Shape();
@@ -178,6 +184,7 @@ export class TableModel {
     });
     railGeo.rotateX(-Math.PI / 2);
     railGeo.translate(0, this.railTopY - railH + bevel, 0);
+    mapBoardGrain(railGeo, OX, OZ);
     const rail = new THREE.Mesh(railGeo, railMat);
     rail.castShadow = true;
     rail.receiveShadow = true;
@@ -185,6 +192,7 @@ export class TableModel {
 
     // pocket fittings: leather-wrapped lips along the rail cut + bags
     const net = makeNet();
+    net.repeat.set(1.5, 1);
     this.disposables.push(net);
     const netMat = new THREE.MeshStandardMaterial({
       map: net,
@@ -194,14 +202,19 @@ export class TableModel {
       roughness: 0.9,
       color: 0xffffff,
     });
-    const bagMat = spec.mode === 'nineball' ? leatherMat : netMat;
+    const cord = new THREE.MeshStandardMaterial({ color: 0xe2cda7, roughness: 0.98 });
+    this.disposables.push(cord);
     this.disposables.push(netMat);
     // pocket liners: one moulded piece per cut — inner wall down into the drop, rolled lip, and a
     // thin flange lying on the rail top (leather on snooker, moulded black rubber on Chinese 8-ball,
     // leather with a brass edge on 9-ball)
-    const linerFace = spec.mode === 'snooker' ? leatherMat : spec.mode === 'eightball' ? linerMat : leatherMat;
+    const linerFace = (spec.mode === 'eightball' ? linerMat : leatherMat).clone();
+    linerFace.vertexColors = true;
+    this.disposables.push(linerFace);
     const T = this.railTopY;
-    const flange = spec.mode === 'snooker' ? 0.02 : 0.016;
+    const flange = spec.mode === 'snooker' ? 0.076 : spec.mode === 'nineball' ? 0.047 : 0.034;
+    const thread = new THREE.MeshStandardMaterial({ color: 0xb89771, roughness: 0.94 });
+    this.disposables.push(thread);
     for (const a of arcs) {
       const span = a.a1 - a.a0;
       const R = a.r;
@@ -210,11 +223,13 @@ export class TableModel {
         [R - 0.0035, T - 0.012],
         [R - 0.0029, T - 0.0055],
         [R - 0.0012, T - 0.0012],
-        [R + 0.0022, T + 0.0021],
-        [R + 0.0065, T + 0.0029],
-        [R + flange * 0.72, T + 0.0021],
-        [R + flange * 0.94, T + 0.0008],
-        [R + flange, T - 0.0006],
+        [R + 0.0022, T + 0.005],
+        [R + 0.008, T + 0.007],
+        [R + flange * 0.72, T + 0.005],
+        [R + flange * 0.94, T + 0.0035],
+        [R + flange, T + 0.0008],
+        [R + flange, T - 0.003],
+        [R + flange - 0.0006, T - 0.016],
       ];
       // lathe angle φ: x = sin φ, z = cos φ → world angle θ = π/2 − φ
       const liner = new THREE.LatheGeometry(
@@ -223,36 +238,83 @@ export class TableModel {
         Math.PI / 2 - a.a1,
         span,
       );
+      // Flare the saddle towards the rail edge, wrapping over its outer face.
+      const outerRadius = (angle: number) => {
+        const dx = Math.cos(angle), dz = Math.sin(angle);
+        const toX = (OX - Math.sign(dx) * a.cx) / Math.max(0.001, Math.abs(dx));
+        const toZ = (OZ - Math.sign(dz) * a.cz) / Math.max(0.001, Math.abs(dz));
+        const axis = geom.pockets[a.pocket];
+        const flare = THREE.MathUtils.smoothstep(dx * axis.ax + dz * axis.az, 0, 0.8);
+        let edge = Math.min(toX, toZ);
+        const x = a.cx + edge * dx, z = a.cz + edge * dz;
+        // The board has a rounded outside corner. Wrap the leather around
+        // that curve, including its drop over the fascia.
+        if (Math.abs(x) > OX - corner && Math.abs(z) > OZ - corner) {
+          const ox = a.cx - Math.sign(x) * (OX - corner), oz = a.cz - Math.sign(z) * (OZ - corner);
+          const along = ox * dx + oz * dz;
+          edge = -along + Math.sqrt(Math.max(0, along * along - ox * ox - oz * oz + corner * corner));
+        }
+        return Math.min(edge + 0.0015, R + flange * (1 + 1.12 * flare));
+      };
+      const coords = liner.attributes.position;
+      const shades = new Float32Array(coords.count * 3);
+      for (let i = 0; i < coords.count; i++) {
+        const x = coords.getX(i), z = coords.getZ(i);
+        const angle = Math.atan2(z, x);
+        const u = THREE.MathUtils.clamp((Math.hypot(x,z) - R) / flange, 0, 1);
+        const r = Math.hypot(x,z) + u * (outerRadius(angle) - R - flange);
+        const y = coords.getY(i);
+        const shade = 0.24 + 0.76 * THREE.MathUtils.smoothstep(y, -0.032, T + 0.006);
+        shades.set([shade, shade, shade], 3 * i);
+        coords.setXYZ(i, Math.cos(angle) * r, y, Math.sin(angle) * r);
+      }
+      liner.setAttribute('color', new THREE.BufferAttribute(shades, 3));
+      liner.computeVertexNormals();
       liner.translate(a.cx, 0, a.cz);
       const mesh = new THREE.Mesh(liner, linerFace);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.group.add(mesh);
-      if (spec.mode === 'nineball') {
-        const edge = new THREE.LatheGeometry(
-          [new THREE.Vector2(R + flange - 0.0004, T - 0.0012), new THREE.Vector2(R + flange + 0.0022, T + 0.0006), new THREE.Vector2(R + flange + 0.0034, T - 0.0012)],
-          Math.max(12, Math.round(span * 40)),
-          Math.PI / 2 - a.a1,
-          span,
-        );
-        edge.translate(a.cx, 0, a.cz);
-        this.group.add(new THREE.Mesh(edge, brassMat));
+      // An inset seam follows the bend of the saddle. On American tables the
+      // same edge is a continuous brass bead; Chinese rubber is left unstitched.
+      if (spec.mode !== 'eightball') {
+        const count = Math.ceil(span * (R + flange) / 0.008);
+        const bead = new THREE.SphereGeometry(1, 6, 4);
+        const stitching = new THREE.InstancedMesh(bead, spec.mode === 'nineball' ? brassMat : thread, count);
+        const stitch = new THREE.Object3D();
+        for (let i = 0; i < count; i++) {
+          const angle = a.a0 + span * (i + 0.5) / count;
+          const r = R + (outerRadius(angle) - R) * 0.72;
+          stitch.position.set(a.cx + r * Math.cos(angle), T + 0.0051, a.cz + r * Math.sin(angle));
+          stitch.rotation.y = -angle;
+          stitch.scale.set(0.0008, 0.0008, r * span / count * (spec.mode === 'nineball' ? 0.56 : 0.35));
+          stitch.updateMatrix();
+          stitching.setMatrixAt(i, stitch.matrix);
+        }
+        this.group.add(stitching);
+        this.disposables.push(stitching);
       }
     }
+    const nets = new Map<number, THREE.LOD>();
     for (const p of geom.pockets) {
       const r = p.r;
-      const pts = [
-        new THREE.Vector2(r * 0.98, -0.045),
-        new THREE.Vector2(r * 1.08, -0.07),
-        new THREE.Vector2(r * 1.12, -0.11),
-        new THREE.Vector2(r * 0.95, -0.16),
-        new THREE.Vector2(r * 0.55, -0.19),
-        new THREE.Vector2(0.001, -0.198),
-      ];
-      const bag = new THREE.Mesh(new THREE.LatheGeometry(pts, 40), bagMat);
-      bag.position.set(p.x, 0, p.z);
-      bag.castShadow = spec.mode === 'nineball';
-      this.group.add(bag);
+      if (spec.mode === 'nineball') {
+        const funnel = new THREE.LatheGeometry([
+          new THREE.Vector2(0.006, -0.24), new THREE.Vector2(r * 0.75, -0.18),
+          new THREE.Vector2(r * 1.08, -0.10), new THREE.Vector2(r * 0.98, -0.045),
+        ], 32);
+        const bag = new THREE.Mesh(funnel, leatherMat);
+        bag.position.set(p.x, 0, p.z);
+        this.group.add(bag);
+      } else {
+        const depth = spec.mode === 'snooker' ? 0.34 : 0.26;
+        const existing = nets.get(r);
+        const bag = existing?.clone() ?? makePocketNet(r, depth, spec.mode === 'snooker' ? 0.125 : 0.085, cord, netMat);
+        if (!existing) nets.set(r, bag);
+        bag.rotation.y = -Math.atan2(p.az, p.ax);
+        bag.position.set(p.x, -0.046, p.z);
+        this.group.add(bag);
+      }
       const ring = new THREE.Mesh(new THREE.TorusGeometry(r * 1.0, 0.003, 8, 40), spec.mode === 'eightball' ? linerMat : brassMat);
       ring.rotation.x = Math.PI / 2;
       ring.position.set(p.x, -0.047, p.z);
@@ -265,6 +327,7 @@ export class TableModel {
       marker.rotation.x = -Math.PI / 2;
       marker.position.set(p.x, 0.0015, p.z);
       marker.renderOrder = 5;
+      this.disposables.push(marker.material);
       this.pocketMarkers.push(marker);
       this.group.add(marker);
     }
@@ -305,83 +368,47 @@ export class TableModel {
     // ---------- body, frieze and legs ----------
     const bodyH = spec.mode === 'snooker' ? 0.2 : 0.17;
     const bodyTop = this.railTopY - railH;
-    // hollow frame (the pocket bags hang inside it)
-    let inX = X0 + 0.06;
-    let inZ = Z0 + 0.06;
-    for (const p of geom.pockets) {
-      inX = Math.max(inX, Math.abs(p.x) + p.r * 1.15 + 0.006);
-      inZ = Math.max(inZ, Math.abs(p.z) + p.r * 1.15 + 0.006);
-    }
-    inX = Math.min(inX, OX - 0.03);
-    inZ = Math.min(inZ, OZ - 0.03);
-    const frameShape = new THREE.Shape();
-    const fx = OX - 0.015;
-    const fz = OZ - 0.015;
-    const rr = 0.04;
-    frameShape.moveTo(-fx + rr, -fz);
-    frameShape.lineTo(fx - rr, -fz);
-    frameShape.quadraticCurveTo(fx, -fz, fx, -fz + rr);
-    frameShape.lineTo(fx, fz - rr);
-    frameShape.quadraticCurveTo(fx, fz, fx - rr, fz);
-    frameShape.lineTo(-fx + rr, fz);
-    frameShape.quadraticCurveTo(-fx, fz, -fx, fz - rr);
-    frameShape.lineTo(-fx, -fz + rr);
-    frameShape.quadraticCurveTo(-fx, -fz, -fx + rr, -fz);
-    const inner = new THREE.Path();
-    inner.moveTo(-inX, -inZ);
-    inner.lineTo(-inX, inZ);
-    inner.lineTo(inX, inZ);
-    inner.lineTo(inX, -inZ);
-    inner.closePath();
-    frameShape.holes.push(inner);
-    const frameGeo = new THREE.ExtrudeGeometry(frameShape, { depth: bodyH, bevelEnabled: false, curveSegments: 8 });
-    frameGeo.rotateX(-Math.PI / 2);
-    frameGeo.translate(0, bodyTop - bodyH, 0);
-    const body = new THREE.Mesh(frameGeo, bodyMat);
-    body.castShadow = true;
-    body.receiveShadow = true;
-    this.group.add(body);
-    // dark underside: slate support and the inside of the frame
-    const under = new THREE.Mesh(new THREE.BoxGeometry(2 * inX, 0.02, 2 * inZ), slateMat);
-    under.position.y = bodyTop - bodyH + 0.02;
-    this.group.add(under);
-    // base moulding and a slim bead under the rail: layered edges catch the spotlight like a
-    // real cabinet, instead of one flat slab
-    const moulding = new THREE.Mesh(new RoundedBoxGeometry(2 * OX + 0.006, 0.028, 2 * OZ + 0.006, 3, 0.011), railMat);
-    moulding.position.y = bodyTop - bodyH + 0.012;
-    moulding.castShadow = true;
-    this.group.add(moulding);
-    const bead = new THREE.Mesh(new RoundedBoxGeometry(2 * OX - 0.012, 0.012, 2 * OZ - 0.012, 3, 0.005), railMat);
-    bead.position.y = bodyTop - 0.004;
-    this.group.add(bead);
-    // recessed apron panels: a darker inset on each long side and end
-    const panelMat = new THREE.MeshPhysicalMaterial({ map: darkWoodTex, color: 0x9a8a80, roughness: 0.55, clearcoat: 0.2, clearcoatRoughness: 0.35, envMapIntensity: 0.35 });
+    // The six aprons terminate at their pocket irons. The bags hang in these
+    // openings, with a narrow chassis carrying the slate and the tops of the legs.
+    const chassis = new THREE.Mesh(new RoundedBoxGeometry(2 * (HL - 0.065), bodyH * 0.64, 2 * (HW - 0.065), 2, 0.009), bodyMat);
+    chassis.position.y = bodyTop - bodyH * 0.68;
+    chassis.castShadow = true;
+    this.group.add(chassis);
+    const panelMat = new THREE.MeshPhysicalMaterial({
+      map: darkWoodTex, color: 0xbca799, roughness: 0.43, clearcoat: 0.26, clearcoatRoughness: 0.28,
+    });
     this.disposables.push(panelMat);
-    const ph = bodyH * 0.52;
-    const py = bodyTop - bodyH / 2 + 0.004;
-    const legInsetX = OX - 0.16;
-    const sideLen = spec.mode === 'snooker' ? (2 * legInsetX) / 3 - 0.2 : 2 * legInsetX - 0.3;
-    const sideXs = spec.mode === 'snooker' ? [-(2 * legInsetX) / 3, 0, (2 * legInsetX) / 3] : [0];
-    for (const sz of [-1, 1])
-      for (const x of sideXs) {
-        const pnl = new THREE.Mesh(new RoundedBoxGeometry(sideLen, ph, 0.008, 2, 0.003), panelMat);
-        pnl.position.set(x, py, sz * (OZ - 0.012));
-        this.group.add(pnl);
+    const apron = (length: number, poses: THREE.Object3D[]) => {
+      // Repeated rails, beads and recessed panels share one draw per profile and length.
+      for (const [width, height, depth, dy, face, radius, material] of [
+        [length, bodyH, 0.12, -bodyH / 2, 0, 0.008, bodyMat],
+        [length + 0.006, 0.017, 0.13, -0.014, 0.002, 0.006, railMat],
+        [length + 0.004, 0.028, 0.138, -bodyH + 0.008, 0.004, 0.009, railMat],
+        [length - 0.07, bodyH * 0.48, 0.012, -bodyH * 0.5, 0.06, 0.005, panelMat],
+      ] as const) {
+        const geo = new RoundedBoxGeometry(width, height, depth, 2, radius);
+        const pos = geo.attributes.position, uv = geo.attributes.uv;
+        for (let i = 0; i < pos.count; i++) uv.setXY(i, pos.getX(i) / 1.25, (pos.getY(i) + pos.getZ(i)) / 0.29);
+        geo.translate(0, bodyTop + dy, face);
+        const pieces = new THREE.InstancedMesh(geo, material, poses.length);
+        poses.forEach((pose, i) => pieces.setMatrixAt(i, pose.matrix));
+        pieces.castShadow = pieces.receiveShadow = true;
+        this.disposables.push(pieces);
+        this.group.add(pieces);
       }
-    for (const sx of [-1, 1]) {
-      const pnl = new THREE.Mesh(new RoundedBoxGeometry(0.008, ph, 2 * OZ - 0.34, 2, 0.003), panelMat);
-      pnl.position.set(sx * (OX - 0.012), py, 0);
-      this.group.add(pnl);
-    }
-    if (spec.mode === 'nineball') {
-      // brass corner plates (classic American styling)
-      for (const sx of [-1, 1])
-        for (const sz of [-1, 1]) {
-          const cap = new THREE.Mesh(new RoundedBoxGeometry(0.06, bodyH * 0.86, 0.06, 3, 0.012), brassMat);
-          cap.position.set(sx * (OX - 0.026), bodyTop - bodyH / 2, sz * (OZ - 0.026));
-          this.group.add(cap);
-        }
-    }
+    };
+    const pose = (x: number, z: number, yaw: number) => {
+      const o = new THREE.Object3D();
+      o.position.set(x, 0, z);
+      o.rotation.y = yaw;
+      o.updateMatrix();
+      return o;
+    };
+    const sides: THREE.Object3D[] = [];
+    for (const sx of [-1, 1]) for (const sz of [-1, 1])
+      sides.push(pose(sx * HL * 0.5, sz * (OZ - 0.092), sz > 0 ? 0 : Math.PI));
+    apron(HL - 0.145, sides);
+    apron(2 * HW - 0.15, [pose(OX - 0.092, 0, Math.PI / 2), pose(-OX + 0.092, 0, -Math.PI / 2)]);
     const floorY = -spec.tableHeight;
     const legTop = bodyTop - bodyH;
     const legH = legTop - floorY;
@@ -418,7 +445,9 @@ export class TableModel {
       L(0.001, 0.03);
       L(0.05 * thick, 0.03);
       L(0.055 * thick, 0.05);
-      L(0.046 * thick, 0.08);
+      L(0.058 * thick, 0.065);
+      L(0.058 * thick, 0.077);
+      L(0.046 * thick, 0.086);
       L(0.041 * thick, 0.12);
       L(0.058 * thick, 0.2);
       L(0.067 * thick, 0.28);
@@ -428,7 +457,11 @@ export class TableModel {
       L(0.047 * thick, 0.7);
       L(0.058 * thick, 0.76);
       L(0.047 * thick, 0.82);
-      L(0.054 * thick, 0.9);
+      L(0.060 * thick, 0.84);
+      L(0.060 * thick, 0.86);
+      L(0.047 * thick, 0.875);
+      L(0.064 * thick, 0.89);
+      L(0.064 * thick, 0.91);
       L(0.066 * thick, 0.95);
       L(0.066 * thick, 1);
       L(0.001, 1);
@@ -436,17 +469,25 @@ export class TableModel {
     }
     const footGeo = new THREE.CylinderGeometry(0.032, 0.036, 0.03, 24);
     footGeo.translate(0, floorY + 0.015, 0);
+    const footShadow = makeBlob();
+    const shadowMat = new THREE.MeshBasicMaterial({ map: footShadow, transparent: true, opacity: 0.78, depthWrite: false });
+    const shadows = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.32, 0.30).rotateX(-Math.PI / 2), shadowMat, legXs.length * 2);
+    this.disposables.push(footShadow, shadowMat, shadows);
+    let footIndex = 0;
     for (const fx of legXs)
       for (const sz of [-1, 1]) {
         const leg = new THREE.Mesh(legGeo, legMat);
-        leg.position.set(fx * (OX - 0.16), 0, sz * (OZ - 0.14));
+        leg.position.set(fx * (OX - 0.29), 0, sz * (OZ - 0.155));
         leg.castShadow = true;
         leg.receiveShadow = true;
         this.group.add(leg);
         const foot = new THREE.Mesh(footGeo, footMat);
         foot.position.copy(leg.position);
         this.group.add(foot);
+        shadows.setMatrixAt(footIndex++, new THREE.Matrix4().makeTranslation(foot.position.x, floorY + 0.003, foot.position.z));
       }
+    shadows.renderOrder = 2;
+    this.group.add(shadows);
 
     // a used chalk cube resting on the rail, cup side up: the kind of thing that makes a table
     // read as a real object rather than a render
@@ -496,6 +537,21 @@ export class TableModel {
       if ((o as THREE.Mesh).geometry) (o as THREE.Mesh).geometry.dispose();
     });
     for (const d of this.disposables) if (!(d as { userData?: { shared?: boolean } }).userData?.shared) d.dispose();
+  }
+}
+
+/** Cut the grain lengthwise on each board, including end rails and vertical faces. */
+function mapBoardGrain(geo: THREE.ExtrudeGeometry, halfX: number, halfZ: number): void {
+  const pos = geo.attributes.position, uv = geo.attributes.uv;
+  for (let i = 0; i < pos.count; i += 3) {
+    const cx = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
+    const cz = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
+    const long = halfZ - Math.abs(cz) < halfX - Math.abs(cx);
+    for (let j = i; j < i + 3; j++) {
+      const along = long ? pos.getX(j) : pos.getZ(j);
+      const inset = long ? Math.abs(pos.getZ(j)) - halfZ : Math.abs(pos.getX(j)) - halfX;
+      uv.setXY(j, along / 1.25, (inset + pos.getY(j)) / 0.29);
+    }
   }
 }
 

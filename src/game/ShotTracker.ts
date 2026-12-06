@@ -11,20 +11,28 @@ export class ShotTracker {
   readonly cushions = new Map<number, Pt[]>();
   firstHit = -1;
   pots = 0;
+  private cleared = new Set<number>();
+
+  get clearedBeforeContact(): boolean {
+    return this.cleared.size > (this.cleared.has(this.firstHit) ? 1 : 0);
+  }
 
   begin(sim: Simulator): void {
     this.start.clear();
     this.cushions.clear();
     this.firstHit = -1;
     this.pots = 0;
+    this.cleared.clear();
     for (const b of sim.balls) if (b.state === 'table') this.start.set(b.id, { x: b.x, z: b.z });
   }
 
   /** Record a collision event. */
   note(e: SimEvent): void {
-    if (e.type === 'ball') {
+    if (e.type === 'clearance' && this.firstHit < 0) {
+      this.cleared.add(e.obstacle);
+    } else if (e.type === 'ball') {
       if (this.firstHit < 0 && (e.a === 0 || e.b === 0)) this.firstHit = e.a === 0 ? e.b : e.a;
-    } else if (e.type === 'cushion' && !e.jaw) {
+    } else if (e.type === 'cushion' && !e.jaw && !e.frozen) {
       const list = this.cushions.get(e.id) ?? [];
       list.push({ x: e.x, z: e.z });
       this.cushions.set(e.id, list);

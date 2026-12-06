@@ -20,6 +20,10 @@ export interface CameraContext {
   /** minimum cue elevation (radians): the view never dips below the cue */
   elevMin: number;
   tableOuter: { x: number; z: number };
+  /** Corners of the displayed model, base and scale prop, in world space. */
+  displayBounds?: THREE.Vector3[];
+  openingProgress?: number;
+  movingTarget?: Pt;
   /** x of the ball-in-hand area (baulk line or head string) */
   placeX: number;
   slowFocus: Pt | null;
@@ -44,6 +48,7 @@ export class CameraRig {
   private shakeT = 0;
   private fitCam = new THREE.PerspectiveCamera();
   private debugCam: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
+  private fitPoint = new THREE.Vector3();
   private smoothFocus = new THREE.Vector3();
 
   constructor(private camera: THREE.PerspectiveCamera) {}
@@ -70,8 +75,9 @@ export class CameraRig {
    * every predicted ball path (cue ball, object balls, cushions it banks off, the pocket) stays in
    * shot. Bank and combination shots get a higher, more top-down angle so the geometry reads.
    */
-  frameShot(pred: Prediction | { paths: Map<number, BallPath>; firstHit: number | null }, table: TableGeom, R: number, fx: number, fz: number): void {
-    const pts: Pt[] = [];
+  frameShot(pred: Prediction | { paths: Map<number, BallPath>; firstHit: number | null }, table: TableGeom, R: number, fx: number, fz: number, subjects: Pt[] = []): void {
+    const pts: Pt[] = [...subjects];
+    const pockets: Pt[] = [];
     let banks = false;
     let combo = false;
     for (const [id, p] of pred.paths) {
@@ -84,7 +90,8 @@ export class CameraRig {
       }
       if (id !== 0 && p.potted >= 0) {
         const pk = table.pockets[p.potted];
-        pts.push({ x: pk.x, z: pk.z });
+        pts.push(pk);
+        if (!pockets.includes(pk)) pockets.push(pk);
         if (p.partners.some((q, k) => q < 0 && isBankContact(table, R, p.pts[p.contacts[k] * 2], p.pts[p.contacts[k] * 2 + 1], p.potted))) banks = true;
         if (pred.firstHit !== null && pred.firstHit !== id) combo = true;
       }
@@ -95,7 +102,7 @@ export class CameraRig {
     }
     const pitch = (banks || combo ? 56 : 42) * DEG;
     const f = fitDistance(pts, fx, fz, pitch, 0.82, this.camera.fov, this.camera.aspect);
-    this.shotFrame = { ...f, pitch, fx, fz };
+    this.shotFrame = { ...f, pitch, fx, fz, pockets: pockets.map(({ x, z }) => ({ x, z })) };
   }
 
   /** Compute the wanted pose for this frame, smooth toward it, and apply it. Returns the tilt-shift strength. */
@@ -113,7 +120,10 @@ export class CameraRig {
     const up = new THREE.Vector3(0, 1, 0);
     const aspect = this.camera.aspect;
     const overhead = c.topView || c.state === 'placing' || c.state === 'frameover' || c.state === 'arrange';
-    if (c.state === 'menu' || (c.state === 'frameover' && c.overlayVisible)) {
+    if (c.state === 'opening') {
+      this.aimPose(dt, c, d, pos, target);
+      this.openingPose(c, pos, target);
+    } else if (c.state === 'menu' || (c.state === 'frameover' && c.overlayVisible)) {
       // slow showcase orbit behind the menu (a little closer and quicker for the victory screen)
       const win = c.state === 'frameover';
       const a = performance.now() * (win ? 0.00011 : 0.00006);
@@ -160,6 +170,11 @@ export class CameraRig {
         if (c.slowFocus) target.lerp(new THREE.Vector3(c.slowFocus.x, 0, c.slowFocus.z), 0.5);
         pos.set(target.x - d.x * 1.9, 1.05, target.z - d.z * 1.9);
       }
+      const subjects = [...(sf?.pockets ?? [])];
+      if (cb.onTable) subjects.push(cb);
+      if (c.movingTarget) subjects.push(c.movingTarget);
+      if (c.slowFocus) subjects.push(c.slowFocus);
+      this.fitSubjects(pos, target, subjects, c.R, c.R * 1.7, 0.78);
     } else {
       this.aimPose(dt, c, d, pos, target);
     }
@@ -181,7 +196,7 @@ export class CameraRig {
     }
     const aimCam = (c.state === 'aim' || c.state === 'charge' || c.state === 'stroke') && !c.topView;
     const rate = aimCam ? 12 : c.state === 'menu' ? 1.5 : c.state === 'replay' ? 2.2 : 3.5;
-    const k = 1 - Math.exp(-Math.max(0, dt) * rate);
+    const k = c.state === 'opening' ? 1 : 1 - Math.exp(-Math.max(0, dt) * rate);
     this.camPos.lerp(pos, k);
     this.camTarget.lerp(target, k);
     this.camUp.lerp(up, k).normalize();
@@ -199,9 +214,52 @@ export class CameraRig {
         this.camera.translateZ(a * 2.5 * Math.cos(this.shakeT * 70));
       }
     }
-    // tilt-shift band follows the subject: stronger from high up, where the model look reads best
-    const high = overhead || c.state === 'menu';
-    return high ? 0.65 : c.state === 'running' || c.state === 'replay' ? 0.55 : 0.4;
+    if (c.state === 'opening') return 0.4 * (1 - (c.openingProgress ?? 0));
+    return c.state === 'menu' || c.state === 'frameover' || c.state === 'replay' ? 0.45 : 0;
+  }
+
+  /** Fit the subjects to the usable part of the frame. Only the display shot may shift off the cue line. */
+  private fitSubjects(pos: THREE.Vector3, target: THREE.Vector3, points: (Pt & { y?: number })[], y: number, radius: number, fill: number, center = false): void {
+    this.fitCam.position.copy(pos);
+    this.fitCam.up.set(0, 1, 0);
+    this.fitCam.lookAt(target);
+    this.fitCam.updateMatrixWorld();
+    const tanV = Math.tan(this.camera.fov * DEG / 2) * fill;
+    const tanH = tanV * this.camera.aspect;
+    let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity;
+    for (const p of points) {
+      const v = this.fitPoint.set(p.x, p.y ?? y, p.z).applyMatrix4(this.fitCam.matrixWorldInverse);
+      if (!finite3(v)) continue;
+      // At distance D the allowed interval on each axis is ±tan(fov/2) * (D - z).
+      left = Math.min(left, v.x - radius - tanH * v.z);
+      right = Math.max(right, v.x + radius + tanH * v.z);
+      bottom = Math.min(bottom, v.y - radius - tanV * v.z);
+      top = Math.max(top, v.y + radius + tanV * v.z);
+    }
+    if (left === Infinity) return;
+    const x = center ? (left + right) * 0.5 : 0;
+    const dy = center ? (bottom + top) * 0.5 : 0;
+    const back = Math.max((right - x) / tanH, (x - left) / tanH, (top - dy) / tanV, (dy - bottom) / tanV, 0);
+    const offset = this.fitPoint.set(x, dy, back).applyQuaternion(this.fitCam.quaternion);
+    pos.add(offset);
+    if (center) target.add(offset.set(x, dy, 0).applyQuaternion(this.fitCam.quaternion));
+  }
+
+  /** Arc around the baulk corner as the lens moves from the entire plinth down to the cue. */
+  private openingPose(c: CameraContext, pos: THREE.Vector3, target: THREE.Vector3): void {
+    const t = c.openingProgress ?? 0;
+    const center = new THREE.Vector3(0, -0.32, 0);
+    const wideYaw = (this.camera.aspect < 1 ? -27 : -52) * DEG;
+    const widePitch = 26 * DEG;
+    const axis = (yaw: number, pitch: number) => new THREE.Vector3(-Math.cos(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.sin(yaw) * Math.cos(pitch));
+    const wide = center.clone().add(axis(wideYaw, widePitch));
+    this.fitSubjects(wide, center, c.displayBounds ?? [], 0, 0, 0.9, true);
+    const toEye = pos.clone().sub(target);
+    const aimPitch = Math.atan2(toEye.y, Math.hypot(toEye.x, toEye.z));
+    const angle = Math.atan2(Math.sin(c.yaw - wideYaw), Math.cos(c.yaw - wideYaw));
+    const distance = THREE.MathUtils.lerp(wide.distanceTo(center), toEye.length(), t);
+    target.lerp(center, 1 - t);
+    pos.copy(target).addScaledVector(axis(wideYaw + angle * t, THREE.MathUtils.lerp(widePitch, aimPitch, t)), distance);
   }
 
   /** Aiming view: behind the cue ball; rises and pulls back for bank / combination / kick routes. */
@@ -255,6 +313,8 @@ export class CameraRig {
     const p = pose(this.autoFrame);
     target.copy(p.tg);
     pos.copy(p.ps);
+    const subjects: Pt[] = [cb, ...(gf?.pts ?? [])];
+    this.fitSubjects(pos, target, subjects, R, R * 1.7, 0.76);
   }
 
   /** Replay: a slow sweep around the shot, following the balls in play. */

@@ -1,6 +1,6 @@
 import type { Pt } from './shotRules';
 
-export type State = 'menu' | 'placing' | 'aim' | 'charge' | 'stroke' | 'running' | 'frameover' | 'replay' | 'arrange';
+export type State = 'menu' | 'opening' | 'placing' | 'aim' | 'charge' | 'stroke' | 'running' | 'frameover' | 'replay' | 'arrange';
 
 export const DEG = Math.PI / 180;
 
@@ -20,4 +20,5 @@ export interface ShotFrame {
   pitch: number;
   fx: number;
   fz: number;
+  pockets?: Pt[];
 }

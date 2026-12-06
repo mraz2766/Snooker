@@ -146,6 +146,18 @@ export function buildGuide(sim: Simulator, rules: RulesEngine, pred: GuidePredic
     contact = { x: (gx + ox) / 2, z: (gz + oz) / 2, color: legal ? 0xffffff : C.foul };
     const op = pred.paths.get(pred.firstHit);
 
+    focusPts.push({ x: sim.balls[0].x, z: sim.balls[0].z }, { x: ox, z: oz });
+    if (op) {
+      // Keep a direct pot or plausible cut in view even when the player hides the guide lines.
+      const pocket = op.potted >= 0 ? table.pockets[op.potted] : table.pockets.find((pk) => {
+        const dx = pk.x - ox;
+        const dz = pk.z - oz;
+        const along = (ox - gx) * dx + (oz - gz) * dz;
+        const across = Math.abs((ox - gx) * dz - (oz - gz) * dx);
+        return along > 0 && across < 0.12 * along;
+      });
+      if (pocket) focusPts.push(pocket);
+    }
     if (short) {
       // first leg only: which way the object ball and the cue ball set off, no verdict
       if (op) {
@@ -156,7 +168,7 @@ export function buildGuide(sim: Simulator, rules: RulesEngine, pred: GuidePredic
       const after = walk(cp, kb, 0, 0.22, null);
       lines.push({ pts: after.pts, color: C.path, width: 1.8, opacity: 0.8, dashed: true, fade: true });
       if (!legal) tag = { x: gx, z: gz, text: t('g.wrong', { n: ballName(rules.balls[pred.firstHit]) }), kind: 'foul' };
-      return { lines, markers, ghost, contact, pockets, tag, focus: { kind: 'plain', pts: [] }, potPocket, potBall };
+      return { lines, markers, ghost, contact, pockets, tag, focus: { kind: 'plain', pts: focusPts }, potPocket, potBall };
     }
 
     // 2. object ball (and, for a combination, the ball it sends)
@@ -258,6 +270,6 @@ export function buildGuide(sim: Simulator, rules: RulesEngine, pred: GuidePredic
     } else if (!short) tag = { ...cue.end, text: t('g.none'), kind: 'foul' };
   }
   // the pocket (or wherever the tag sits) must be in view too
-  if (tag && focusKind !== 'plain') focusPts.push({ x: tag.x, z: tag.z });
+  if (tag && (focusKind !== 'plain' || tag.kind === 'pot' || tag.kind === 'miss')) focusPts.push({ x: tag.x, z: tag.z });
   return { lines, markers, ghost, contact, pockets, tag, focus: { kind: focusKind, pts: focusPts }, potPocket, potBall };
 }

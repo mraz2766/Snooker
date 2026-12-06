@@ -33,7 +33,7 @@ Real dimensions: 12 ft snooker table 3569×1778 mm, 52.5 mm balls; 9 ft pool tab
   - object-ball line to the pocket, with small ticks where it banks off a cushion (jaw contacts at the pocket mouth don't count); for a combination it follows the next ball; the target pocket lights up
   - cue-ball path after contact (position play): dashed, fading with distance, with a ring where it stops; solid red into the pocket on a scratch
   - a floating tag at the pocket: 进球 (pot) / 翻袋进球 (bank) / 组合进球 (combination) / 解球 · (kick prefix) / 偏 x 厘米 (misses by x cm) / 磕袋角 (hits the jaw) / 母球落袋 (scratch) / 犯规 · 先碰 X (foul) / 空杆 (no contact)
-- **Impact feel**: a fast 75 ms accelerating thrust, a short hit-stop scaled with power (18–68 ms), a camera kick, a layered tip sound and vibration on supported devices; a pot triggers a brief slow-motion follow
+- **Impact feel**: a fast 75 ms accelerating thrust, a camera kick, a layered tip sound and vibration on supported devices; a pot triggers a brief slow-motion follow
 - **Sound** (`src/audio/Audio.ts`, fully procedural Web Audio, no sample files). Volume, brightness and length follow the collision speed from the physics, every sound is panned by where it happens on the table, and everything goes through a small-room reverb:
   - ball–ball: a phenolic "clack" built from inharmonic resonant bands at 3–7 kHz, plus a body knock
   - cushion: a rubber thud, a wooden rail knock on firm hits, and a cloth brush
@@ -59,21 +59,23 @@ Real dimensions: 12 ft snooker table 3569×1778 mm, 52.5 mm balls; 9 ft pool tab
   - overlays fade in and out
   - scoreboard: a gold bar marks the active player and the score pops when it goes up
   - banners: the letters settle in between gold hairlines; a foul makes the banner shake
-  - a ball chip rises out of the pocket on each pot (with +points in snooker)
+  - a ball chip identifies each pocketed ball, and the settled shot determines its score
   - a "×N in a row" chip appears on a run of 3 or more pots
 - **Victory screen**:
   - trophy, gold confetti and a count-up of the score, with stats (match score, high break), while the camera orbits the table
   - losing to the computer shows a quieter version without the confetti
 
-## Chinese eight-ball (`src/rules/eightball.ts`)
+## Playing rules
 
-9 ft Chinese table (57.15 mm balls, tight pockets, blue cloth). Simplified CBSA rules:
-- break from behind the head string; a legal break pots a ball or drives at least 4 object balls to a cushion, otherwise it is a foul; an 8 potted on the break is re-spotted;
-- the table is open after the break; the first legally potted ball decides solids / stripes;
-- every shot must first hit your own group (anything except the 8 on an open table, the 8 once your group is cleared), then pot a ball or send a ball to a cushion;
-- a foul gives the opponent ball in hand anywhere;
-- potting the 8 after clearing your group wins the rack; potting it early or together with a foul loses;
-- **the 8 must be called**: while you are on the 8, a gold tag marks the called pocket (by default the pocket the guide shows the 8 dropping in; click any pocket to change it). Potting the 8 in any other pocket loses the rack. The computer calls the pocket it is aiming at.
+**Chinese eight-ball.** The table stays open after the break. On an open table, potting a ball from the group first struck establishes that group. Potting only the other group passes the turn. Once your group is clear, a legal eight wins in any pocket. Potting the eight early, with the last ball of your group, or on a foul during regular play loses the rack. A dry break requires four different object balls to reach a cushion. After a weak break the incoming player can accept ball in hand or choose who re-breaks. [CBSA playing rules](https://www.cbsa.org.cn/MobileAdaptations/NewListDetails.aspx?id=4538347D7A897698&key=8088BC038344C4523B5F8ECBC7425072)
+
+**House rule for the eight on the break.** Pocketing the eight on the break is always a foul in this game. The eight is spotted, groups stay open, and the opponent receives ball in hand behind the head string. If the cue ball stayed in play, the opponent can also accept its resting position. CBSA section 5.4 permits the breaker to continue after an otherwise legal eight on the break.
+
+Pool matches end when a player wins five racks.
+
+**Nine-ball.** The nine is racked on the foot spot with the one at the apex. Strike the lowest ball first. The game uses the WPA ranking-event three-ball break rule. After an otherwise legal break that falls short, the incoming player may accept the table or pass it back. A declared push out after a legal break waives the first-contact and rail requirements. The opponent may pass the shot back, and a nine pocketed on the push is spotted. Two consecutive fouls trigger a warning and the third by the same player loses the rack. [WPA playing rules](https://wpapool.com/wp-content/uploads/2025/09/2025.09.15-WPA-Rules.pdf#page=22) · [WPA break regulation 16](https://wpapool.com/wp-content/uploads/2025/10/2025.09.15-WPA-Regs-NP.pdf#page=8)
+
+**Snooker.** Play reds and colours alternately, then yellow through black. Use the rules menu to nominate a colour or a free ball. Otherwise the direction of aim indicates the colour on a colour stroke. After a foul, the incoming player can require the offender to play again. On an eligible miss, the player can request that the previous position be restored. A third consecutive failure from a restored position with a full ball available loses the frame after a warning. On the final black the first pot or foul decides the frame. Equal scores lead to a re-spotted black, a draw for the choice of striker, and cue ball in hand in the D. [WPBSA rules of snooker](https://wpbsa.com/wp-content/uploads/2198_WPBSA-Rulebook-2024-25.pdf)
 
 ## Computer opponent (`src/game/AI.ts`)
 
@@ -101,13 +103,13 @@ Inspired by the direct pull-to-shoot feel of [pixel-pool](https://github.com/wil
 | Spin | Drag the dot on the small ball, bottom left (double-click to centre) | — |
 | Zoom | Mouse wheel | — |
 | Ball in hand | Move the cue ball, click to place | Enter |
-| Cue elevation (jump / massé) | Drag the slim track beside the spin ball (double-click = level) | Alt + ↑/↓ |
+| Cue elevation | Drag the slim track beside the spin ball (double-click = level) | Alt + ↑/↓ |
 | Replay last shot | Replay button top right, or on the frame-over screen; click anywhere to skip | R |
 | Practice: undo last shot / place balls freely | Buttons top right (practice only) | U / B |
 | Practice: save / load position | Pause menu | — |
 | Top view / mute / menu | Buttons top right | T / M / Esc |
 
-Cue elevation is never below what the table forces (just enough to clear cushions and nearby balls); the player can raise it up to 80°. An elevated stroke drives the ball into the slate, which throws it back up: from ~15° a firm stroke jumps the cue ball (it clears balls in its flight and bounces down), and steep strokes with side make it curve (massé). It resets to level after each shot.
+Cue elevation is never below what the table forces (just enough to clear cushions and nearby balls); the player can raise it up to 80°. In snooker the cue ball stays on the cloth and an elevated stroke with side spin can curve around an obstacle (massé). In Chinese eight-ball and nine-ball a firm elevated stroke can lift the cue ball. Jump-pot feedback requires clearing an object ball before first contact. After each shot the tip returns to centre and the chosen elevation resets.
 
 Practice is available for all three games ("练习" on each card).
 
@@ -134,7 +136,7 @@ All three tables share one look: a high-end scale model displayed in a dark gall
 - Balls: phenolic-resin clearcoat; number discs and the cue-ball spots are projected onto the sphere per pixel, so they stay perfectly round and crisp.
 - Tables: full-depth cloth-covered cushions that run into each pocket jaw; moulded pocket liners (inner wall, rolled lip, flange on the rail) — leather on snooker, black rubber on Chinese 8-ball, leather with a brass edge on 9-ball; layered cabinet (bead, inset apron panels, base moulding); turned legs with lengthwise grain (snooker, 9-ball) or heavy tapered square legs (Chinese 8-ball), all on levelling feet. Polished mahogany / dark walnut satin / honey maple; diamond sights on the pool tables.
 - Cues: one lathe-turned mesh with a full-length painted atlas (colour, roughness, metal, clearcoat). Snooker: ash shaft with arrow grain, brass ferrule and 3/4 joint, ebony butt with gold-edged splice points. Pool: maple shaft, white ferrule, steel joint with black rings, bird's-eye forearm with veneered ebony points, Irish-linen wrap, ebony sleeve with pearl inlays. Laminated leather tip with a chalked dome.
-- Post-processing: MSAA → GTAO contact shadows → tilt-shift (miniature lens, stronger from high camera angles) → soft bloom → neutral tone mapping → colour grade with vignette and fine grain. "auto" quality sheds passes on slow machines.
+- Rendering: automatic quality adjusts render resolution. Desktop combines the display transform and presentation lens in one pass, while mobile renders directly to the screen. High quality adds ambient occlusion and highlight bloom. Shots are in focus throughout play.
 - **Cloth** (`src/render/felt.ts`): a shader-level worsted cloth, so it holds up at any distance.
   - fibre fuzz: a tiling field of short hairs lying mostly along the nap, sampled at two scales (5 cm and ~18 cm, rotated) so it never visibly repeats; it varies colour, roughness and a micro-bump normal
   - soft dye mottling
@@ -145,5 +147,4 @@ All three tables share one look: a high-end scale model displayed in a dark gall
   - a used chalk cube rests on the rail; chalk texture on the cue tip
 - **Cloth wear** (`src/render/ClothMarks.ts`): chalk dust is left where the cue ball was struck, and faint burnished tracks where balls ran (heavier where they skidded). It builds up over the session and older marks slowly settle. Can be turned off in Settings.
 - **Crowd**: synthesized applause for special pots, for 50+ and century breaks in snooker, and on winning a frame.
-- **First load**: the page shows a splash at once; three.js, its extras and the game load as separate chunks in parallel (the entry chunk is ~10 KB gzipped). Phones start "auto" quality without AO at a lower resolution, use half-size cloth textures, skip the idle pre-building of other tables, and keep only the current and previous table's textures in GPU memory.
-- **Load performance**: textures that take time to build are cached and stay on the GPU for the session (ball textures, cloth markings, environment maps, floor textures). Ball decals are only stamped over the rows they cover. A new table is built before the old one is disposed, so its shader programs are reused rather than recompiled. While the menu is up, the other tables are pre-built in idle time. Switching games went from ~1.4 s to under ~0.1 s.
+- **First load**: the menu creates just the snooker table. The other tables build on selection. Cloth and ball details, floor textures and environment maps are cached; phones retain bed and environment maps for the current and preceding mode. Camera motion reuses the table shadow map.

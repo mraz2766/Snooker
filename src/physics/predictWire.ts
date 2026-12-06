@@ -1,5 +1,5 @@
 import { Simulator, type SimEvent, type StrikeParams } from './Simulator';
-import { predictShot, type BallPath } from './predict';
+import { predictInSlices, type BallPath } from './predict';
 import { specFor, type GameMode } from './specs';
 
 /**
@@ -41,6 +41,13 @@ export function packSim(sim: Simulator): { balls: Float64Array; states: string[]
 const sims = new Map<GameMode, Simulator>();
 
 export function runRequest(r: PredictRequest): WirePrediction {
+  const task = runRequestInSlices(r);
+  let next = task.next();
+  while (!next.done) next = task.next();
+  return next.value;
+}
+
+export function* runRequestInSlices(r: PredictRequest): Generator<void, WirePrediction> {
   let sim = sims.get(r.mode);
   if (!sim) {
     sim = new Simulator(specFor(r.mode));
@@ -70,7 +77,7 @@ export function runRequest(r: PredictRequest): WirePrediction {
     b.state = r.states[i] as typeof b.state;
   }
   sim.bagCounts = r.bagCounts.slice();
-  const p = predictShot(sim, r.params, r.maxTime);
+  const p = yield* predictInSlices(sim, r.params, r.maxTime);
   return {
     id: r.id,
     paths: [...p.paths],

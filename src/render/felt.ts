@@ -135,10 +135,10 @@ export interface FeltOptions {
 export function makeFelt(mat: THREE.MeshPhysicalMaterial, opts: FeltOptions = {}): THREE.MeshPhysicalMaterial {
   const uniforms = {
     feltMap: { value: feltDetail() },
-    feltTile: { value: opts.tile ?? 0.05 },
-    feltContrast: { value: opts.contrast ?? 1.0 },
-    feltBump: { value: opts.bump ?? 2.0 },
-    feltNap: { value: opts.nap ?? 0.07 },
+    feltTile: { value: opts.tile ?? 0.032 },
+    feltContrast: { value: opts.contrast ?? 0.52 },
+    feltBump: { value: opts.bump ?? 0.85 },
+    feltNap: { value: opts.nap ?? 0.048 },
   };
   mat.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, uniforms);
@@ -165,11 +165,13 @@ uniform float feltNap;`,
         `#include <map_fragment>
 vec3 fN = normalize(vFeltN);
 vec2 fuv = abs(fN.y) > 0.5 ? vFeltPos.xz : (abs(fN.x) > abs(fN.z) ? vFeltPos.zy : vFeltPos.xy);
+float footprint = max(length(dFdx(fuv)), length(dFdy(fuv)));
+float fibreDetail = 1.0 - smoothstep(0.00045, 0.0028, footprint);
 vec4 fd1 = texture2D(feltMap, fuv / feltTile);
 vec4 fd2 = texture2D(feltMap, mat2(0.8, -0.6, 0.6, 0.8) * fuv / (feltTile * 3.7) + 0.37);
 float fuzz = fd1.r * 0.65 + fd2.r * 0.35;
 float mott = fd2.g * 0.6 + fd1.g * 0.4;
-diffuseColor.rgb *= (1.0 + (fuzz - 0.5) * feltContrast) * (1.0 + (mott - 0.5) * 0.12);
+diffuseColor.rgb *= (1.0 + (fuzz - 0.5) * feltContrast * fibreDetail) * (1.0 + (mott - 0.5) * 0.12);
 vec3 fV = normalize(cameraPosition - vFeltPos);
 vec2 fh = fV.xz;
 float fl = length(fh);
@@ -194,7 +196,7 @@ diffuseColor.rgb *= 1.0 - along * feltNap * step(0.5, fN.y);`,
   vec3 fB = fq1p * fst0.y + fq0p * fst1.y;
   float fdet = max(dot(fT, fT), dot(fB, fB));
   float fsc = fdet == 0.0 ? 0.0 : inversesqrt(fdet);
-  vec2 fnm = (fd1.ba * 2.0 - 1.0) * feltBump;
+  vec2 fnm = (fd1.ba * 2.0 - 1.0) * feltBump * fibreDetail;
   normal = normalize(fT * (fnm.x * fsc) + fB * (fnm.y * fsc) + normal);
 }`,
       );

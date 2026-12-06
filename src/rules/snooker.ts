@@ -1,5 +1,7 @@
 import type { Simulator } from '../physics/Simulator';
 import { ballName, type BallInfo, type Outcome, type RulesEngine, type ShotSummary } from './types';
+import { spotOnLine } from './types';
+import { snookered, snookeredFromD } from './snookerSight';
 import { t } from '../i18n';
 
 export const SNOOKER_COLORS = {
@@ -35,6 +37,15 @@ export class SnookerRules implements RulesEngine {
   highBreak: [number, number] = [0, 0];
   frameNumber = 1;
   phase: Phase = 'red';
+  nominated = -1;
+  freeBall = false;
+  mayReturn = false;
+  blackChoice = false;
+  replaceOffered = false;
+  repeatedMisses = 0;
+
+  private checkFree = false;
+  fromHand = false;
   nameOf = (i: number) => t('player', { n: i + 1 });
   private spots: { x: number; z: number }[] = [];
   private baulkX = 0;
@@ -77,6 +88,11 @@ export class SnookerRules implements RulesEngine {
     this.scores = [0, 0];
     this.currentBreak = 0;
     this.phase = 'red';
+    this.seqTarget = FIRST_COLOUR;
+    this.nominated = -1;
+    this.replaceOffered = false;
+    this.repeatedMisses = 0;
+    this.fromHand = this.freeBall = this.checkFree = this.mayReturn = this.blackChoice = false;
     this.player = (this.frameNumber - 1) % 2;
   }
 
@@ -93,18 +109,38 @@ export class SnookerRules implements RulesEngine {
   }
 
   targetLabel(): string {
+    if (this.nominated > 0) return (this.freeBall ? t('s.freeBall') + ' · ' : '') + this.nm(this.nominated);
+    if (this.freeBall) return t('s.freeBall') + ' · ' + (this.phase === 'red' ? t('s.red') : this.nm(this.seqTarget));
     if (this.phase === 'red') return t('s.red');
     if (this.phase === 'colour') return t('s.anyColour');
     return this.nm(this.seqTarget);
   }
 
   targetColors(): string[] {
+    if (this.nominated > 0) return [this.balls[this.nominated].color];
     if (this.phase === 'red') return [SNOOKER_COLORS.red];
     if (this.phase === 'colour') return COLOUR_HEX;
     return [COLOUR_HEX[this.seqTarget - FIRST_COLOUR]];
   }
 
   isLegalFirst(id: number): boolean {
+    if (this.nominated > 0) return id === this.nominated;
+    return this.on(id);
+  }
+
+  aimedColour(sim: Simulator, dirX: number, dirZ: number): number {
+    const cue = sim.balls[0];
+    let nearest = -1, best = -Infinity;
+    for (const b of sim.balls) {
+      if (b.id < FIRST_COLOUR || b.state !== 'table') continue;
+      const dx = b.x - cue.x, dz = b.z - cue.z;
+      const alignment = (dx * dirX + dz * dirZ) / Math.hypot(dx, dz);
+      if (alignment > best) { best = alignment; nearest = b.id; }
+    }
+    return nearest;
+  }
+
+  on(id: number): boolean {
     if (id <= 0) return false;
     if (this.phase === 'red') return id <= 15;
     if (this.phase === 'colour') return id >= FIRST_COLOUR;
@@ -143,19 +179,40 @@ export class SnookerRules implements RulesEngine {
     let foul = false;
     let foulVal = 4;
     const reasons: string[] = [];
-    const first = shot.firstHit;
-    const pottedReds = shot.potted.filter((i) => i <= 15);
-    const pottedColours = shot.potted.filter((i) => i >= FIRST_COLOUR);
+    const finalBlack = phase === 'sequence' && this.seqTarget === 21;
+    const declared = this.nominated;
+    const free = this.freeBall && declared > 0 && !this.on(declared) ? declared : -1;
+    const contacts = shot.events.filter(e => e.type === 'touching');
+    const away = contacts.find(e => e.away && this.isLegalFirst(e.id));
+    const physicalHits = shot.simultaneous ?? (shot.firstHit === null ? [] : [shot.firstHit]);
+    const hit = away?.id ?? (physicalHits.includes(free) ? free : shot.firstHit);
+    const illegalSplit = !away && physicalHits.length > 1 && physicalHits.some(id =>
+      free > 0 ? id !== free && !this.on(id) : phase !== 'red' || !this.on(id));
+    const missedOn = hit === null || !this.isLegalFirst(hit);
+    const off = shot.events.flatMap(e => e.type === 'offTable' ? [e.id] : []);
+    const remaining = phase === 'sequence'
+      ? this.balls.slice(this.seqTarget).reduce((sum,b) => sum + b.value, 0)
+      : (reds + [...shot.potted, ...off].filter(id => id > 0 && id <= 15).length) * 8 + 27 + (phase === 'colour' ? 7 : 0);
+    const leadBefore = Math.abs(this.scores[0] - this.scores[1]);
+    const first = free > 0 && hit === free ? (phase === 'red' ? 1 : this.seqTarget) : hit;
+    const pots = shot.potted.filter(id => id !== free);
+    if (free > 0 && shot.potted.includes(free) && (phase === 'red' || !pots.includes(this.seqTarget)))
+      pots.push(phase === 'red' ? 1 : this.seqTarget);
+    const clearedByProxy = phase === 'sequence' && shot.potted.includes(free) && !shot.potted.includes(this.seqTarget);
+    this.nominated = -1;
+    this.mayReturn = this.freeBall = this.blackChoice = this.replaceOffered = false;
+    const pottedReds = pots.filter((i) => i <= 15);
+    const pottedColours = pots.filter((i) => i >= FIRST_COLOUR);
     let points = 0;
     const respot: number[] = [];
     let nominated = -1;
 
-    const onValue = phase === 'red' ? 1 : phase === 'colour' ? 7 : value(this.seqTarget);
+    const onValue = phase === 'red' ? 1 : phase === 'colour' ? (declared >= FIRST_COLOUR ? value(declared) : 4) : value(this.seqTarget);
 
     if (first === null) {
       foul = true;
       reasons.push(t('s.missedAll'));
-      foulVal = Math.max(foulVal, phase === 'colour' ? 4 : onValue);
+      foulVal = Math.max(foulVal, onValue);
     } else if (phase === 'red') {
       if (first > 15) {
         foul = true;
@@ -173,7 +230,12 @@ export class SnookerRules implements RulesEngine {
         foul = true;
         reasons.push(t('s.hitRedOnColour'));
       } else {
-        nominated = first;
+        nominated = declared >= FIRST_COLOUR ? declared : first;
+        if (first !== nominated) {
+          foul = true;
+          reasons.push(t('s.hitFirst', { b: this.nm(first) }));
+          foulVal = Math.max(foulVal, value(first), value(nominated));
+        }
       }
       for (const c of pottedColours) {
         if (c !== nominated) {
@@ -194,26 +256,48 @@ export class SnookerRules implements RulesEngine {
         reasons.push(t('s.hitFirst', { b: this.nm(first) }));
         foulVal = Math.max(foulVal, value(first), onValue);
       }
-      for (const c of shot.potted) {
+      for (const c of pots) {
         if (c !== this.seqTarget) {
           foul = true;
           reasons.push(t('s.potted', { b: this.nm(c) }));
           foulVal = Math.max(foulVal, value(c), onValue);
         }
       }
-      if (!foul && shot.potted.includes(this.seqTarget)) points = value(this.seqTarget);
+      if (!foul && pots.includes(this.seqTarget)) points = value(this.seqTarget);
+    }
+    if (contacts.some(e => !e.away) || (free > 0 && hit !== free)) {
+      foul = true;
+      reasons.push(t(contacts.some(e => !e.away) ? 's.touchFoul' : 's.wrongFree'));
+    }
+    if (illegalSplit) {
+      foul = true;
+      reasons.push(t('s.split'));
+    }
+    if (off.length) {
+      foul = true;
+      reasons.push(t('rules.offTable'));
+    }
+    if (free > 0 && !points && sim.balls[0].state === 'table' && sim.balls.filter(b => b.id && b.state === 'table').length > 2 &&
+        snookered(sim, id => this.on(id), sim.balls[0].x, sim.balls[0].z, free)) {
+      foul = true;
+      reasons.push(t('s.freeSnooker'));
     }
     if (shot.cuePotted) {
       foul = true;
       reasons.push(t('s.inOff'));
       foulVal = Math.max(foulVal, onValue === 7 && phase === 'colour' ? (nominated > 0 ? value(nominated) : 4) : onValue);
     }
+    if (foul) {
+      points = 0;
+      foulVal = Math.max(foulVal, onValue);
+      for (const id of [...shot.potted, ...off, ...(away ? [away.id] : physicalHits), ...contacts.filter(e => !e.away).map(e => e.id)]) {
+        if (id > 0) foulVal = Math.max(foulVal, id === free ? onValue : value(id));
+      }
+    }
     foulVal = Math.min(7, Math.max(4, foulVal));
-
-    // colours come back unless legally potted in the final sequence
-    for (const c of pottedColours) {
-      const legalSeqPot = phase === 'sequence' && !foul && c === this.seqTarget;
-      if (!legalSeqPot) respot.push(c);
+    for (const id of [...new Set([...shot.potted, ...off])].sort((a,b) => b-a)) {
+      if (id !== free && id < FIRST_COLOUR) continue;
+      if (id === free || phase !== 'sequence' || foul || id !== this.seqTarget) respot.push(id);
     }
 
     const opp = 1 - this.player;
@@ -255,20 +339,27 @@ export class SnookerRules implements RulesEngine {
       // respotted colours are still "on the table" for the purpose of the sequence
       let target = -1;
       for (let i = FIRST_COLOUR; i <= FIRST_COLOUR + 5; i++) {
-        if (sim.balls[i].state === 'table' || respot.includes(i)) {
+        if (sim.balls[i].state === 'table' || respot.includes(i) || (clearedByProxy && i === this.seqTarget)) {
           target = i;
           break;
         }
       }
-      this.seqTarget = target;
+      this.seqTarget = target < 0 ? 21 : target;
     }
 
     let frameOver = false;
     let winner = -1;
-    if (this.phase === 'sequence' && this.seqTarget === -1) {
+    const nonStriker = 1 - this.player;
+    const awardBlack = this.phase === 'sequence' && this.seqTarget === 21 && this.scores[nonStriker] - this.scores[this.player] > 7;
+    if ((finalBlack && (foul || points > 0)) || awardBlack) {
       if (this.scores[0] === this.scores[1]) {
         // re-spotted black
-        respot.push(FIRST_COLOUR + 5);
+        if (!respot.includes(21)) respot.push(21);
+        this.endBreak();
+        this.player = Math.random() < 0.5 ? 0 : 1;
+        this.blackChoice = this.fromHand = true;
+        this.checkFree = false;
+        this.repeatedMisses = 0;
         this.seqTarget = FIRST_COLOUR + 5;
         message = t('s.respotted');
         detail = t('s.respottedSub', { p: this.nameOf(this.player) });
@@ -285,6 +376,9 @@ export class SnookerRules implements RulesEngine {
           pointsScored: points,
         };
       }
+      this.seqTarget = 21;
+      respot.length = 0;
+      continueTurn = false;
       frameOver = true;
       winner = this.scores[0] > this.scores[1] ? 0 : 1;
       this.frames[winner]++;
@@ -292,13 +386,30 @@ export class SnookerRules implements RulesEngine {
       detail = `${this.scores[0]} – ${this.scores[1]}`;
     }
 
+    const leadAfter = Math.abs(this.scores[0] - this.scores[1]);
+    const remainingAfter = this.phase === 'sequence'
+      ? this.balls.slice(this.seqTarget).reduce((sum, b) => sum + b.value, 0)
+      : reds * 8 + 27 + (this.phase === 'colour' ? 7 : 0);
+    this.replaceOffered = foul && !frameOver && missedOn &&
+      (this.repeatedMisses > 0 || (leadBefore <= remaining && leadAfter <= remainingAfter));
+    if (!this.replaceOffered) this.repeatedMisses = 0;
+    if (this.replaceOffered && this.repeatedMisses >= 2) {
+      winner = opp;
+      this.frames[winner]++;
+      frameOver = true;
+      message = t('s.winsFrame', { p: this.nameOf(winner) });
+      detail = t('s.threeMisses');
+    }
+    this.mayReturn = this.checkFree = foul && !frameOver;
+    if (frameOver) this.replaceOffered = false;
+    this.fromHand = shot.cuePotted || off.includes(0);
     return {
       foul,
       foulPoints: foul ? foulVal : 0,
       message,
       detail,
       continueTurn,
-      ballInHand: shot.cuePotted ? 'D' : 'none',
+      ballInHand: this.fromHand && !frameOver ? 'D' : 'none',
       respot,
       frameOver,
       winner,
@@ -306,13 +417,19 @@ export class SnookerRules implements RulesEngine {
     };
   }
 
-  sync(_sim: Simulator): void {}
+  sync(sim: Simulator): void {
+    if (!this.checkFree) return;
+    this.checkFree = false;
+    const on = (id: number) => this.on(id);
+    this.freeBall = this.fromHand ? snookeredFromD(sim, on, this.baulkX, this.dR) : snookered(sim, on);
+  }
 
   private endBreak(): void {
     this.currentBreak = 0;
   }
 
   respot(sim: Simulator, id: number): void {
+    if (id < FIRST_COLOUR) return;
     const idx = id - FIRST_COLOUR;
     const own = this.spots[idx];
     if (sim.isFree(own.x, own.z, id)) {
@@ -327,15 +444,6 @@ export class SnookerRules implements RulesEngine {
       }
     }
     // as near as possible to own spot, towards the top cushion, else back towards baulk
-    for (let d = 0.001; d < 4; d += 0.001) {
-      if (sim.isFree(own.x + d, own.z, id)) {
-        sim.place(id, own.x + d, own.z);
-        return;
-      }
-      if (sim.isFree(own.x - d, own.z, id)) {
-        sim.place(id, own.x - d, own.z);
-        return;
-      }
-    }
+    spotOnLine(sim, id, own.x, own.z, id >= 20);
   }
 }

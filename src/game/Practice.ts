@@ -20,7 +20,15 @@ export function captureTable(mode: GameMode, sim: Simulator, rules: RulesEngine)
 }
 
 export function restoreTable(snap: TableSnap, sim: Simulator, rules: RulesEngine): boolean {
-  if (snap.balls.length !== sim.balls.length) return false;
+  if (snap.mode !== rules.mode || snap.balls?.length !== sim.balls.length || !Array.isArray(snap.bags)) return false;
+  let saved;
+  try {
+    saved = JSON.parse(snap.rules);
+  } catch {
+    return false;
+  }
+  if (saved?.mode !== rules.mode) return false;
+  rules.newFrame(sim);
   snap.balls.forEach((s, i) => {
     const b = sim.balls[i];
     b.x = s.x;
@@ -33,7 +41,7 @@ export function restoreTable(snap: TableSnap, sim: Simulator, rules: RulesEngine
   });
   sim.bagCounts = snap.bags.slice();
   const keepName = rules.nameOf;
-  Object.assign(rules, JSON.parse(snap.rules));
+  Object.assign(rules, saved);
   rules.nameOf = keepName;
   rules.sync(sim);
   return true;

@@ -10,8 +10,9 @@ splash.innerHTML = `<div class="sp-ball"></div><div class="sp-text">${t('load.te
 document.body.appendChild(splash);
 
 import('./game/Game')
-  .then(({ Game }) => {
-    new Game(app);
+  .then(async ({ Game }) => {
+    const game = new Game(app);
+    await game.ready;
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         splash.classList.add('done');

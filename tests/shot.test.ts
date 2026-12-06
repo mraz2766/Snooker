@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import { Simulator, type SimEvent } from '../src/physics/Simulator';
-import { EIGHTBALL_SPEC, SNOOKER_SPEC } from '../src/physics/specs';
+import { EIGHTBALL_SPEC, NINEBALL_SPEC, SNOOKER_SPEC } from '../src/physics/specs';
 import { predictShot } from '../src/physics/predict';
 import { packSim, runRequest } from '../src/physics/predictWire';
 import { classifyPot, fitDistance, isBankContact } from '../src/game/shotRules';
@@ -84,7 +84,7 @@ describe('shot framing', () => {
 });
 
 describe('camera safety', () => {
-  const states: State[] = ['menu', 'placing', 'aim', 'charge', 'stroke', 'running', 'frameover', 'replay', 'arrange'];
+  const states: State[] = ['menu', 'opening', 'placing', 'aim', 'charge', 'stroke', 'running', 'frameover', 'replay', 'arrange'];
   const ctx = (state: State, over: Partial<CameraContext> = {}): CameraContext => ({
     state,
     topView: false,
@@ -103,6 +103,40 @@ describe('camera safety', () => {
     ...over,
   });
   const finite = (v: THREE.Vector3) => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
+
+  it.each([16 / 9, 390 / 844])('keeps the complete display and the cue-side shot framed at aspect %s', (aspect) => {
+    const cam = new THREE.PerspectiveCamera(aspect < 1 ? 55 : 40, aspect, 0.01, 80);
+    const rig = new CameraRig(cam);
+    rig.syncProjection();
+    const displayBounds: THREE.Vector3[] = [];
+    for (const x of [-2.1, 2.1]) for (const z of [-1.25, 1.6]) {
+      displayBounds.push(new THREE.Vector3(x, -0.93, z), new THREE.Vector3(x, 0.05, z));
+    }
+    const target = { x: 0.65, z: 0.3 };
+    const pocket = { x: 1.8, z: 0.92 };
+    const c = ctx('opening', { displayBounds, openingProgress: 0, guideFocus: { kind: 'plain', pts: [target, pocket] } });
+    const assertInFrame = (world: THREE.Vector3, fill: number) => {
+      const ndc = world.clone().project(cam);
+      expect(Math.abs(ndc.x)).toBeLessThanOrEqual(fill + 1e-6);
+      expect(Math.abs(ndc.y)).toBeLessThanOrEqual(fill + 1e-6);
+      expect(ndc.z).toBeLessThan(1);
+      expect(ndc.z).toBeGreaterThan(-1);
+    };
+    rig.update(1 / 60, c);
+    cam.updateMatrixWorld();
+    for (const point of displayBounds) assertInFrame(point, 0.9);
+    c.openingProgress = 1;
+    expect(rig.update(1 / 60, c)).toBe(0);
+    const lastOpening = cam.position.clone();
+    c.state = 'aim';
+    expect(rig.update(1 / 60, c)).toBe(0);
+    expect(cam.position.distanceTo(lastOpening)).toBeLessThan(1e-6);
+    cam.updateMatrixWorld();
+    for (const p of [c.cue, target, pocket]) assertInFrame(new THREE.Vector3(p.x, c.R, p.z), 0.76);
+    for (const state of ['charge', 'stroke', 'running', 'placing'] as const) {
+      expect(rig.update(1 / 60, { ...c, state })).toBe(0);
+    }
+  });
 
   it('never produces a NaN camera, whatever it is fed', () => {
     const bad: Partial<CameraContext>[] = [
@@ -203,54 +237,64 @@ describe('prediction worker wire format', () => {
   });
 });
 
-describe('jump shots', () => {
-  const R = SNOOKER_SPEC.R;
-  const lone = () => {
-    const sim = snooker();
-    sim.createBalls(1);
+describe('elevated strokes', () => {
+  const strike = { dirX: 1, dirZ: 0, cueSpeed: 5, side: 0, height: 0, elevation: Math.PI / 4 };
+  const layout = (spec: typeof SNOOKER_SPEC, z = 0) => {
+    const sim = new Simulator(spec);
+    sim.createBalls(2);
     sim.place(0, -0.5, 0);
+    sim.place(1, -0.16, z);
     return sim;
   };
 
-  it('a steep, firm stroke lifts the cue ball off the cloth and it lands again', () => {
-    const sim = lone();
-    sim.strike({ dirX: 1, dirZ: 0, cueSpeed: 4, side: 0, height: 0, elevation: (40 * Math.PI) / 180 });
-    let peak = 0;
-    for (let i = 0; i < 20000 && !sim.settled; i++) {
+  it('keeps snooker on the cloth, including the predicted first contact', () => {
+    const sim = layout(SNOOKER_SPEC);
+    expect(runRequest({ ...packSim(sim), mode: 'snooker', params: strike, id: 1, maxTime: 0.3 }).firstHit).toBe(1);
+    sim.strike(strike);
+    for (let i = 0; i < 72; i++) {
       sim.advance(1 / 240);
-      peak = Math.max(peak, sim.balls[0].y);
+      expect(sim.balls[0].y).toBe(sim.spec.R);
     }
-    expect(peak).toBeGreaterThan(R + 0.01);
-    // a hop, not a flight across the room
-    expect(peak).toBeLessThan(R + 0.12);
-    expect(sim.balls[0].y).toBeCloseTo(R, 6);
-    expect(sim.settled).toBe(true);
+    expect(sim.events.some(e => e.type === 'ball')).toBe(true);
+    expect(sim.events.some(e => e.type === 'clearance')).toBe(false);
   });
 
-  it('a level stroke never leaves the cloth', () => {
-    const sim = lone();
-    sim.strike({ dirX: 1, dirZ: 0, cueSpeed: 6, side: 0, height: 0, elevation: (3 * Math.PI) / 180 });
-    for (let i = 0; i < 500; i++) {
-      sim.advance(1 / 240);
-      expect(sim.balls[0].y).toBe(R);
-    }
+  it.each([EIGHTBALL_SPEC, NINEBALL_SPEC])('records a real clearance and landing in $mode', spec => {
+    const sim = layout(spec);
+    sim.strike(strike);
+    sim.advance(0.42);
+    expect(sim.events.filter(e => e.type === 'clearance')).toHaveLength(1);
+    expect(sim.events.find(e => e.type === 'clearance')).toMatchObject({ obstacle: 1 });
+    expect(sim.events.some(e => e.type === 'ball')).toBe(false);
+    expect(sim.balls[0].y).toBeCloseTo(spec.R, 5);
   });
 
-  it('a jumping cue ball clears a ball in its path', () => {
-    const sim = snooker();
-    sim.createBalls(2);
-    sim.place(0, -0.5, 0);
-    sim.place(1, -0.5 + 0.18, 0);
-    sim.strike({ dirX: 1, dirZ: 0, cueSpeed: 4, side: 0, height: 0, elevation: (45 * Math.PI) / 180 });
-    // 0.3 s: the flight and landing, before any cushion could bring it back
-    for (let i = 0; i < 72; i++) sim.advance(1 / 240);
-    // the obstacle was jumped, not hit
-    expect(sim.events.some((e) => e.type === 'ball')).toBe(false);
-    expect(sim.balls[0].x).toBeGreaterThan(sim.balls[1].x);
+  it('a low airborne clip transfers momentum and counts as contact', () => {
+    const sim = layout(NINEBALL_SPEC);
+    sim.place(1, -0.39, 0);
+    sim.strike(strike);
+    sim.advance(0.14);
+    expect(sim.balls[1].vx).toBeGreaterThan(0.1);
+    expect(sim.events.find(e => e.type === 'ball')).toMatchObject({ a: 0, b: 1 });
+    expect(sim.balls[1].y).toBeGreaterThanOrEqual(sim.spec.R);
+  });
+
+  it('does not count an airborne near miss or a level collision as a jump over a ball', () => {
+    const sim = layout(NINEBALL_SPEC, 0.07);
+    sim.strike(strike);
+    expect(sim.balls[0].vy).toBeGreaterThan(0);
+    sim.advance(0.3);
+    expect(sim.events.some(e => e.type === 'clearance')).toBe(false);
+    const level = layout(NINEBALL_SPEC);
+    level.strike({ ...strike, elevation: 0.045 });
+    level.advance(0.12);
+    expect(level.balls[0].y).toBe(level.spec.R);
+    expect(level.events.some(e => e.type === 'ball')).toBe(true);
+    expect(level.events.some(e => e.type === 'clearance')).toBe(false);
   });
 });
 
-describe('Chinese 8-ball called pocket', () => {
+describe('Chinese 8-ball finish', () => {
   const onEight = () => {
     const sim = new Simulator(EIGHTBALL_SPEC);
     const rules = new EightBallRules();
@@ -265,28 +309,10 @@ describe('Chinese 8-ball called pocket', () => {
   const potIn = (pocket: number): SimEvent[] => [{ type: 'pocket', t: 1, id: 8, pocket, speed: 1 }];
   const sum = (events: SimEvent[]) => ({ events, firstHit: 8, potted: [8], cuePotted: false, cushionAfterContact: true });
 
-  it('the shooter must call; the 8 in the called pocket wins', () => {
+  it.each([0, 1, 2, 3, 4, 5])('a legal eight wins in pocket %i', pocket => {
     const { sim, rules } = onEight();
-    expect(rules.onEight()).toBe(true);
-    rules.called = 5;
-    const o = rules.evaluate(sim, sum(potIn(5)));
-    expect(o.frameOver && o.winner === 0 && !o.foul).toBe(true);
-  });
-
-  it('the 8 in another pocket loses', () => {
-    const { sim, rules } = onEight();
-    rules.called = 5;
-    const o = rules.evaluate(sim, sum(potIn(4)));
-    expect(o.frameOver).toBe(true);
-    expect(o.winner).toBe(1);
-  });
-
-  it('the call is cleared after every shot', () => {
-    const { sim, rules } = onEight();
-    rules.called = 2;
-    sim.balls[8].state = 'table';
-    rules.evaluate(sim, { events: [], firstHit: 8, potted: [], cuePotted: false, cushionAfterContact: true });
-    expect(rules.called).toBe(-1);
+    const o = rules.evaluate(sim, sum(potIn(pocket)));
+    expect(o).toMatchObject({ frameOver: true, winner: 0, foul: false });
   });
 });
 

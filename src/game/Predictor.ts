@@ -1,6 +1,6 @@
 import type { Simulator, StrikeParams } from '../physics/Simulator';
 import type { GameMode } from '../physics/specs';
-import { packSim, runRequest, type PredictRequest, type WirePrediction } from '../physics/predictWire';
+import { packSim, runRequestInSlices, type PredictRequest, type WirePrediction } from '../physics/predictWire';
 import type { GuidePrediction } from './GuideController';
 
 function unwire(w: WirePrediction): GuidePrediction {
@@ -19,6 +19,8 @@ export class Predictor {
   private worker: Worker | null = null;
   private busy = false;
   private sentAt = 0;
+  private sent: PredictRequest | null = null;
+  private fallbackFrame = 0;
   private seq = 0;
   private pending: PredictRequest | null = null;
   /** ids up to this one were requested before the last reset */
@@ -32,6 +34,9 @@ export class Predictor {
         this.worker?.terminate();
         this.worker = null;
         this.busy = false;
+        const newest = this.pending ?? this.sent;
+        this.pending = null;
+        if (newest && newest.id > this.floor) this.send(newest);
       };
     } catch {
       this.worker = null;
@@ -45,20 +50,25 @@ export class Predictor {
   /** Ask for the prediction of `params` on the current table. */
   request(mode: GameMode, sim: Simulator, params: StrikeParams, maxTime = 8): void {
     const req: PredictRequest = { id: ++this.seq, mode, ...packSim(sim), params, maxTime };
-    if (!this.worker) {
-      this.land(runRequest(req));
-      return;
-    }
-    // a worker that never answered (crashed mid-run) must not block the guide forever
-    if (this.busy && performance.now() - this.sentAt < 1500) {
-      this.pending = req;
-      return;
+    if (this.busy) {
+      if (!this.worker || performance.now() - this.sentAt < 1500) {
+        this.pending = req;
+        return;
+      }
+      this.worker.terminate();
+      this.worker = null;
+      this.pending = null;
     }
     this.send(req);
   }
 
   /** Forget the current prediction (new shot, new table). */
   reset(): void {
+    if (this.fallbackFrame) {
+      cancelAnimationFrame(this.fallbackFrame);
+      this.fallbackFrame = 0;
+      this.busy = false;
+    }
     this.latest = null;
     this.pending = null;
     this.floor = this.seq;
@@ -67,7 +77,25 @@ export class Predictor {
   private send(req: PredictRequest): void {
     this.busy = true;
     this.sentAt = performance.now();
-    this.worker!.postMessage(req);
+    this.sent = req;
+    if (this.worker) {
+      this.worker.postMessage(req);
+      return;
+    }
+    const task = runRequestInSlices(req);
+    const tick = () => {
+      const until = performance.now() + 3;
+      do {
+        const step = task.next();
+        if (step.done) {
+          this.fallbackFrame = 0;
+          this.land(step.value);
+          return;
+        }
+      } while (performance.now() < until);
+      this.fallbackFrame = requestAnimationFrame(tick);
+    };
+    this.fallbackFrame = requestAnimationFrame(tick);
   }
 
   private land(w: WirePrediction): void {
@@ -85,6 +113,7 @@ export class Predictor {
   }
 
   dispose(): void {
+    this.reset();
     this.worker?.terminate();
   }
 }

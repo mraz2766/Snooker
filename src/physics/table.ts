@@ -11,6 +11,7 @@ export interface Vec2 {
 }
 
 export interface CushionSeg {
+  rail: number;
   ax: number;
   az: number;
   bx: number;
@@ -20,6 +21,7 @@ export interface CushionSeg {
 }
 
 export interface Knuckle {
+  rail: number;
   x: number;
   z: number;
   r: number;
@@ -180,7 +182,7 @@ export function buildTable(spec: TableSpec): TableGeom {
     return Math.min(0.12, (spec.cushionDepth + 0.02) / Math.max(0.3, s));
   };
 
-  for (const d of defs) {
+  for (const [rail, d] of defs.entries()) {
     const ends: { tangentNose: Vec2; tangentJaw: Vec2; jawEnd: Vec2; arc: Vec2[]; tip: Vec2 }[] = [];
     for (const [tip, other] of [
       [d.a, d.b],
@@ -198,8 +200,8 @@ export function buildTable(spec: TableSpec): TableGeom {
       const t2 = { x: tip.p.x + u2.x * tdist, z: tip.p.z + u2.z * tdist };
       const jl = jawLenFor(tip.angle);
       const jawEnd = { x: tip.p.x + u2.x * jl, z: tip.p.z + u2.z * jl };
-      knuckles.push({ x: c.x, z: c.z, r: tip.k, pocket: tip.pocket });
-      segs.push({ ax: t2.x, az: t2.z, bx: jawEnd.x, bz: jawEnd.z, jaw: true, pocket: tip.pocket });
+      knuckles.push({ rail, x: c.x, z: c.z, r: tip.k, pocket: tip.pocket });
+      segs.push({ rail, ax: t2.x, az: t2.z, bx: jawEnd.x, bz: jawEnd.z, jaw: true, pocket: tip.pocket });
       // arc from t2 to t1 around c (the short way)
       const a0 = Math.atan2(t2.z - c.z, t2.x - c.x);
       let a1 = Math.atan2(t1.z - c.z, t1.x - c.x);
@@ -216,7 +218,7 @@ export function buildTable(spec: TableSpec): TableGeom {
       ends.push({ tangentNose: t1, tangentJaw: t2, jawEnd, arc, tip: tip.p });
     }
     segs.push({
-      ax: ends[0].tangentNose.x,
+      rail, ax: ends[0].tangentNose.x,
       az: ends[0].tangentNose.z,
       bx: ends[1].tangentNose.x,
       bz: ends[1].tangentNose.z,

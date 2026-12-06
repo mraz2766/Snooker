@@ -67,11 +67,11 @@ export function makeBedTexture(spec: TableSpec, geom: TableGeom, extent: number,
   // brushed nap: long faint streaks running from the baulk end to the top
   {
     const rnd = mulberry(91);
-    for (let i = 0; i < 900; i++) {
+    for (let i = 0; i < 340; i++) {
       const y = rnd() * H;
       const x = rnd() * W;
-      ctx.strokeStyle = rnd() < 0.5 ? 'rgba(255,255,255,0.007)' : 'rgba(0,0,0,0.012)';
-      ctx.lineWidth = 6 + rnd() * 18;
+      ctx.strokeStyle = rnd() < 0.5 ? 'rgba(255,255,255,0.003)' : 'rgba(0,0,0,0.004)';
+      ctx.lineWidth = 2 + rnd() * 6;
       ctx.beginPath();
       ctx.moveTo(x, y);
       ctx.lineTo(x + W * (0.08 + rnd() * 0.2), y + (rnd() - 0.5) * 4);
@@ -157,11 +157,11 @@ export function makeBedTexture(spec: TableSpec, geom: TableGeom, extent: number,
 
 const bedCache = new Map<string, THREE.CanvasTexture>();
 /** bed texture width in texels: phones use half (a quarter of the memory) */
-let bedWidth = 4096;
+let bedWidth = 2048;
 
 /** Smaller cloth textures for phones and small tablets. */
 export function setMobileTextures(on: boolean): void {
-  bedWidth = on ? 2048 : 4096;
+  bedWidth = on ? 1024 : 2048;
 }
 
 /** Free the cached cloth textures of every table type not in `keep` (mobile GPU memory). */
@@ -175,8 +175,8 @@ export function trimBedCache(keep: string[]): void {
 
 /** Figured mahogany / walnut grain. */
 export function makeWood(base: string, dark: string, seed: number, maxAniso: number): THREE.CanvasTexture {
-  const W = 2048;
-  const H = 512;
+  const W = 1024;
+  const H = 256;
   const [c, ctx] = canvas(W, H);
   const rnd = mulberry(seed);
   const grd = ctx.createLinearGradient(0, 0, 0, H);
@@ -188,10 +188,10 @@ export function makeWood(base: string, dark: string, seed: number, maxAniso: num
   // grain lines
   for (let i = 0; i < 520; i++) {
     const y0 = rnd() * H;
-    const amp = 2 + rnd() * 10;
+    const amp = 1 + rnd() * 3;
     const freq = 0.002 + rnd() * 0.006;
     const ph = rnd() * 10;
-    ctx.strokeStyle = rnd() < 0.5 ? `rgba(20, 8, 3, ${0.05 + rnd() * 0.16})` : `rgba(255, 190, 130, ${0.02 + rnd() * 0.06})`;
+    ctx.strokeStyle = rnd() < 0.5 ? `rgba(20, 8, 3, ${0.05 + rnd() * 0.16})` : `rgba(255, 190, 130, ${0.01 + rnd() * 0.035})`;
     ctx.lineWidth = 0.6 + rnd() * 2.2;
     ctx.beginPath();
     for (let x = 0; x <= W; x += 16) {
@@ -327,7 +327,7 @@ function drawBall(opts: {
   spots?: boolean;
 }): HTMLCanvasElement {
   const hi = opts.number !== undefined || opts.spots;
-  const W = hi ? 1536 : 512;
+  const W = hi ? 1024 : 128;
   const H = W / 2;
   const [c, ctx] = canvas(W, H);
   const ivory = '#ebe6d8';
@@ -343,7 +343,7 @@ function drawBall(opts: {
   }
   // very subtle resin mottling, so the colour is not a flat CG fill
   const rnd = mulberry(opts.number ?? 99);
-  for (let i = 0; i < 900; i++) {
+  for (let i = 0; i < 340; i++) {
     ctx.fillStyle = `rgba(255,255,255,${rnd() * 0.014})`;
     ctx.beginPath();
     ctx.arc(rnd() * W, rnd() * H, 2 + rnd() * (W / 100), 0, Math.PI * 2);
@@ -397,6 +397,27 @@ function drawBall(opts: {
   }
   ctx.putImageData(img, 0, 0);
   return c;
+}
+
+/** Linear height and roughness detail for pebbled leather, in the liner's UV space. */
+export function makeLeatherGrain(): THREE.CanvasTexture {
+  const n = 128;
+  const [surface, ctx] = canvas(n, n);
+  const rnd = mulberry(817);
+  ctx.fillStyle = '#b4b4b4';
+  ctx.fillRect(0, 0, n, n);
+  for (let i = 0; i < 1450; i++) {
+    const x = rnd() * n, y = rnd() * n, size = 0.3 + rnd() * 1.7;
+    const shade = 105 + Math.floor(rnd() * 115);
+    ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
+    ctx.beginPath();
+    ctx.ellipse(x, y, size, size * 0.65, rnd() * Math.PI, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(surface);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(4, 2);
+  return tex;
 }
 
 /** Netting alpha texture for snooker pocket bags. */

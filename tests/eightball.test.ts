@@ -55,7 +55,8 @@ describe('Chinese eight-ball rules', () => {
     const o = rules.evaluate(sim, shot({ firstHit: 1, potted: [8, 3] }));
     expect(o.frameOver).toBe(false);
     expect(o.respot).toContain(8);
-    expect(o.continueTurn).toBe(true);
+    expect(o).toMatchObject({ foul: true, continueTurn: false, ballInHand: 'head', pointsScored: 0 });
+    expect(rules.player).toBe(1);
     // the break pot does not assign groups
     expect(rules.groups).toEqual([null, null]);
   });

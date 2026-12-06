@@ -18,6 +18,7 @@ export type HudAction =
   | 'aiLevel'
   | 'lang'
   | 'settings'
+  | 'placeBreak'
   | 'setGuide'
   | 'setMarks'
   | 'setSlowmo'
@@ -34,6 +35,7 @@ export type HudAction =
 
 export interface HudCallbacks {
   action(a: HudAction): void;
+  rule(choice: string): void;
   spin(side: number, height: number): void;
   /** cue elevation chosen on the HUD (degrees) */
   elev(deg: number): void;
@@ -106,13 +108,14 @@ export class Hud {
       </div>
       <div id="power" class="hidden"><span class="plbl" data-i="hud.power"></span><div class="pbar"><div class="pfill"></div></div><div class="pval"></div></div>
       <div id="hint" data-i="hud.hint2"></div>
+      <button id="move-break" class="hidden" data-i="hud.placeBreak"></button>
+      <select id="rule-options" class="hidden"></select>
       <div id="stack">
         <div id="bih" class="hidden" data-i="hud.bih"></div>
         <div id="ai-badge" class="hidden"></div>
         <div id="streak" class="hidden"><b></b><span></span></div>
       </div>
       <div id="gtag" class="hidden"><i></i><span></span></div>
-      <div id="calltag" class="hidden"><i></i><span></span></div>
       <div id="replaytag" class="hidden"><b></b><span data-i="replay.label"></span><em data-i="replay.skip"></em></div>
       <div id="toast" class="hidden"></div>
       <div id="pops"></div>
@@ -122,6 +125,17 @@ export class Hud {
     `;
     parent.appendChild(root);
     this.root = root;
+    const choices = $<HTMLSelectElement>(root, '#rule-options');
+    choices.addEventListener('change', () => {
+      this.cb.rule(choices.value);
+      choices.selectedIndex = 0;
+      choices.blur();
+    });
+    const moveBreak = $<HTMLButtonElement>(root, '#move-break');
+    moveBreak.addEventListener('click', () => {
+      moveBreak.blur();
+      this.cb.action('placeBreak');
+    });
     root.querySelectorAll<HTMLButtonElement>('#side-buttons button[data-a]').forEach((b) => {
       b.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -430,19 +444,6 @@ export class Hud {
     if (span.textContent !== tag.text) span.textContent = tag.text;
   }
 
-  /** The pocket called for the 8-ball (screen px), or null. */
-  setCallTag(tag: { x: number; y: number; text: string } | null): void {
-    const el = $(this.root, '#calltag');
-    if (!tag) {
-      el.classList.add('hidden');
-      return;
-    }
-    el.classList.remove('hidden');
-    el.style.transform = `translate(${Math.round(tag.x)}px, ${Math.round(tag.y)}px) translate(-50%, 60%)`;
-    const span = $(el, 'span');
-    if (span.textContent !== tag.text) span.textContent = tag.text;
-  }
-
   /** Replay badge with a progress bar (0..1), or null to hide. */
   setReplay(progress: number | null): void {
     const el = $(this.root, '#replaytag');
@@ -457,10 +458,24 @@ export class Hud {
     if (text) el.textContent = text;
   }
 
+  private lastOptions = '';
+  setRuleOptions(options: [string, string][], hand: string): void {
+    const key = JSON.stringify([options,hand]);
+    if (this.lastOptions === key) return;
+    this.lastOptions = key;
+    const el = $<HTMLSelectElement>(this.root, '#rule-options');
+    el.classList.toggle('hidden', !options.length);
+    el.setAttribute('aria-label', t('rules.options'));
+    el.replaceChildren(new Option(t('rules.options'), ''), ...options.map(([value,label]) => new Option(label,value)));
+    $(this.root, '#bih').textContent = hand;
+  }
+
   setFlags(f: {
     muted: boolean;
     top: boolean;
     ballInHand: boolean;
+    opening: boolean;
+    placeBreak: boolean;
     running: boolean;
     replay: boolean;
     practice: boolean;
@@ -473,6 +488,8 @@ export class Hud {
     $(this.root, '[data-a="arrange"]').classList.toggle('on', f.arranging);
     $(this.root, '[data-a="undo"]').classList.toggle('dim', !f.canUndo);
     this.root.classList.toggle('practice', f.practice);
+    this.root.classList.toggle('opening', f.opening);
+    $(this.root, '#move-break').classList.toggle('hidden', !f.placeBreak);
     $(this.root, '#bih').classList.toggle('hidden', !f.ballInHand);
     this.root.classList.toggle('running', f.running);
   }

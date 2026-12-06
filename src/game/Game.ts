@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { Simulator, type StrikeParams } from '../physics/Simulator';
 import { cueSpeedFromPower, specFor, type GameMode, type TableSpec } from '../physics/specs';
-import { predictShot } from '../physics/predict';
 import { SnookerRules } from '../rules/snooker';
 import { NineBallRules } from '../rules/nineball';
 import { EightBallRules } from '../rules/eightball';
@@ -69,6 +68,7 @@ interface Stroke {
  * worker), the per-shot bookkeeping and replay in ShotTracker.
  */
 export class Game {
+  readonly ready: Promise<unknown>;
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(40, 1, 0.01, 80);
@@ -105,9 +105,17 @@ export class Game {
   private elevUser = 0;
   private power = 0;
   private topView = false;
-  private camPitch = 12 * DEG;
+  private camPitch = 22 * DEG;
+  private openingElapsed = 0;
+  private canMoveCue = false;
   private camDist = 1;
-  private hitStop = 0;
+  private shotSubjects: { x: number; z: number }[] = [];
+  private shadowState?: State;
+  private shadowTime = 0;
+  private shadowYaw = NaN;
+  private shadowElevation = NaN;
+  private shadowHeight = NaN;
+  private shadowSide = NaN;
 
   // aim guide: the prediction runs in a worker; the view is rebuilt when a new one lands
   private predictor = new Predictor();
@@ -143,7 +151,6 @@ export class Game {
   private potFX = new PotFX();
   private shot = new ShotTracker();
   private potStreak = 0;
-  private jumped = false;
   private recorder = new ReplayRecorder();
   private recEvent = 0;
   private replay: ReplayPlayer | null = null;
@@ -152,24 +159,22 @@ export class Game {
   private lastVictory: Parameters<Hud['victory']>[0] | null = null;
 
   // practice: undo, free placement
+  private previousStroke: TableSnap | null = null;
+  private fullBallAvailable = false;
   private undoSnap: TableSnap | null = null;
   private dragBall = -1;
-
-  // Chinese 8-ball: pocket called for the 8
-  private callPocket = -1;
-  private callManual = false;
-  private callHinted = false;
 
   private pointer = { down: false, button: 0, x: 0, y: 0, sx: 0, sy: 0, dragged: false, t: 0 };
 
   constructor(private container: HTMLElement) {
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.mobile ? 1.75 : 2));
     this.renderer.toneMapping = THREE.NeutralToneMapping;
-    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
     container.appendChild(this.renderer.domElement);
     // if the GPU drops the context (driver reset, memory pressure), let the browser restore it
     // instead of leaving a black canvas
@@ -188,6 +193,7 @@ export class Game {
 
     this.hud = new Hud(document.body, {
       action: (a) => this.onAction(a),
+      rule: choice => this.chooseRule(choice),
       spin: (x, y) => {
         if (this.humanCanAim) this.setSpin(x, y);
       },
@@ -202,9 +208,11 @@ export class Game {
     window.addEventListener('resize', () => this.resize());
     this.resize();
     this.showMenu(true);
+    // Compile the currently selected mobile table, including its cue and guide, while the splash is up.
+    this.ready = this.mobile && this.settings.quality !== 'high'
+      ? this.renderer.compileAsync(this.scene, this.camera)
+      : Promise.resolve();
     this.renderer.setAnimationLoop(() => this.frame());
-    // phones keep only the table in play in GPU memory: no idle pre-building of the others
-    if (!this.mobile) this.prewarm();
     (window as unknown as { __game: Game }).__game = this;
   }
 
@@ -216,13 +224,14 @@ export class Game {
     const old = this.table
       ? { table: this.table, balls: this.balls, cue: this.cue, guide: this.guide, arena: this.arena, marks: this.marks, mode: this.mode }
       : null;
+    this.renderer.shadowMap.needsUpdate = true;
     this.mode = mode;
     this.spec = specFor(mode);
     this.sim = new Simulator(this.spec);
     this.rules = this.makeRules();
     const aniso = this.renderer.capabilities.getMaxAnisotropy();
     this.table = new TableModel(this.spec, this.sim.table, aniso);
-    this.balls = new BallSet(this.spec.R, this.rules.balls);
+    this.balls = new BallSet(this.spec.R, this.rules.balls, this.spec.clothColor);
     this.cue = new CueModel(this.spec, aniso);
     this.guide = new AimGuide(this.spec.R);
     this.arena = new Arena(this.renderer, this.scene, this.spec, this.table.outerX, this.table.outerZ);
@@ -239,8 +248,9 @@ export class Game {
           keep.cue.dispose();
           keep.arena.dispose(this.scene);
           keep.marks.dispose();
+          keep.guide.dispose();
           // phones: keep the cached textures of this table and the last one only
-          if (this.mobile) {
+          if (this.mobile && this.mode === mode) {
             trimBedCache([mode, keep.mode]);
             trimEnvCache([mode, keep.mode]);
           }
@@ -250,7 +260,6 @@ export class Game {
     this.scene.add(this.table.group, this.balls.group, this.cue.group, this.guide.group, this.marks.mesh);
     this.hud.setMiscueLimit(this.spec.miscueLimit);
     this.audio.halfLength = this.spec.playL / 2;
-    this.camDist = mode === 'snooker' ? 1.05 : 0.9;
     this.recorder.clear();
     this.undoSnap = null;
     this.predictor.reset();
@@ -258,44 +267,6 @@ export class Game {
     this.rules.newFrame(this.sim);
     this.rules.sync(this.sim);
     this.balls.sync(this.sim);
-  }
-
-  /**
-   * While the menu is up, quietly build the other tables' textures (balls, cloth markings,
-   * environment) and upload them, one table per idle slot, so the first game of any kind starts
-   * without a hitch. Everything built here is cached and shared.
-   */
-  private prewarm(): void {
-    const idle = (fn: () => void) =>
-      'requestIdleCallback' in window ? requestIdleCallback(fn, { timeout: 2500 }) : setTimeout(fn, 400);
-    const modes: GameMode[] = ['eightball', 'nineball', 'snooker'];
-    const step = (i: number) => {
-      if (i >= modes.length) return;
-      idle(() => {
-        const m = modes[i];
-        if (m !== this.mode) {
-          const spec = specFor(m);
-          const sim = new Simulator(spec);
-          const rules = m === 'snooker' ? new SnookerRules() : m === 'eightball' ? new EightBallRules() : new NineBallRules();
-          const aniso = this.renderer.capabilities.getMaxAnisotropy();
-          const table = new TableModel(spec, sim.table, aniso);
-          const balls = new BallSet(spec.R, rules.balls);
-          const arena = new Arena(this.renderer, new THREE.Scene(), spec, table.outerX, table.outerZ);
-          const up = (o: THREE.Object3D) =>
-            o.traverse((n) => {
-              const mat = (n as THREE.Mesh).material as THREE.MeshStandardMaterial | THREE.MeshStandardMaterial[] | undefined;
-              for (const mm of Array.isArray(mat) ? mat : mat ? [mat] : []) if (mm.map?.userData.shared) this.renderer.initTexture(mm.map);
-            });
-          up(table.group);
-          up(balls.group);
-          table.dispose();
-          balls.dispose();
-          arena.dispose(new THREE.Scene());
-        }
-        step(i + 1);
-      });
-    };
-    setTimeout(() => step(0), 1200);
   }
 
   /** Allowed aiming-camera distance (m) for the current table. */
@@ -328,11 +299,6 @@ export class Game {
     return this.state === 'aim' && !this.aiTurn;
   }
 
-  /** Chinese 8-ball and the shooter is on the 8: a pocket must be called. */
-  private get onEight(): boolean {
-    return this.mode === 'eightball' && (this.rules as EightBallRules).onEight();
-  }
-
   private resetAI(): void {
     this.aiTask = null;
     this.aiPlan = null;
@@ -361,13 +327,28 @@ export class Game {
     this.elevUser = 0;
     this.yaw = 0;
     this.topView = false;
-    this.undoSnap = null;
+    this.camPitch = 22 * DEG;
+    this.camDist = this.mode === 'snooker' ? 1.22 : 1.03;
+    this.undoSnap = this.previousStroke = null;
     this.recorder.clear();
-    this.resetCall();
     this.resetAI();
     this.enterPlacing();
+    this.enterAim();
+    this.rig.autoFrame = 0;
+    this.canMoveCue = true;
+    this.pointer.down = false;
+    this.openingElapsed = 0;
+    this.state = 'opening';
+    this.cue.group.visible = false;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) this.finishOpening();
     const label = t(this.mode === 'snooker' ? 'b.frame' : 'b.rack', { n: this.rules.frameNumber });
     this.hud.banner(label, this.practice ? t('practice') : t('b.toBreak', { p: this.rules.nameOf(this.rules.player) }), 'info', 2.2);
+  }
+
+  private finishOpening(): void {
+    this.state = 'aim';
+    this.guideVersion = -1;
+    if (this.aiTurn || !this.placeValid) this.enterPlacing();
   }
 
   private showMenu(first: boolean): void {
@@ -460,6 +441,10 @@ export class Game {
     el.addEventListener('contextmenu', (e) => e.preventDefault());
     el.addEventListener('pointerdown', (e) => {
       this.audio.unlock();
+      if (this.state === 'opening') {
+        this.finishOpening();
+        return;
+      }
       el.setPointerCapture(e.pointerId);
       this.pointer = { down: true, button: e.button, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, dragged: false, t: performance.now() };
       if (this.state === 'replay') {
@@ -508,6 +493,7 @@ export class Game {
       this.hud.fadeHint();
     });
     el.addEventListener('pointerup', (e) => {
+      if (!this.pointer.down) return;
       const wasDrag = this.pointer.dragged;
       this.pointer.down = false;
       if (this.state === 'arrange') {
@@ -522,8 +508,6 @@ export class Game {
       if (this.state === 'placing') {
         this.movePlacing(e.clientX, e.clientY);
         if (this.placeValid) this.enterAim();
-      } else if (this.state === 'aim' && this.onEight) {
-        this.tryCallPocket(e.clientX, e.clientY);
       }
     });
     el.addEventListener('pointercancel', () => {
@@ -566,6 +550,11 @@ export class Game {
         e.preventDefault();
         this.endReplay();
       }
+      return;
+    }
+    if (this.state === 'opening' && (k === 'Enter' || k === ' ')) {
+      e.preventDefault();
+      if (down && !e.repeat) this.finishOpening();
       return;
     }
     if (k === ' ') {
@@ -631,10 +620,100 @@ export class Game {
     }
   }
 
+  private ruleOptions(): [string,string][] {
+    const options: [string,string][] = [];
+    if ((this.state !== 'aim' && this.state !== 'placing') || this.aiTurn) return options;
+    const r = this.rules;
+    const add = (key: string) => options.push([key,t(key)]);
+    if (r instanceof NineBallRules) {
+      if (r.canPush) add(r.pushing ? 'n.pushCancel' : 'n.push');
+      if (r.passOption) add('rules.return');
+    } else if (r instanceof SnookerRules) {
+      if (r.mayReturn || r.blackChoice) add('rules.return');
+      if (r.replaceOffered && this.previousStroke) add('s.replace');
+      if (r.freeBall && r.nominated > 0) add('s.noFree');
+      if (r.freeBall || r.phase === 'colour') {
+        for (const b of this.sim.balls) {
+          if (b.id && b.state === 'table' && (r.freeBall ? !r.on(b.id) : b.id >= 16))
+            options.push([String(b.id), t('s.nominate',{ b:ballName(r.balls[b.id]) })]);
+        }
+      }
+      if (r.phase === 'sequence' && r.seqTarget === 21 && r.scores[r.player] - r.scores[1-r.player] > 7) add('s.claim');
+    } else if (r instanceof EightBallRules) {
+      if (r.weakBreak) { add('e.rebreakSelf'); add('e.rebreakOther'); }
+      if (r.breakCuePosition) add('e.acceptPosition');
+      for (const id of r.kitchenTargets(this.sim)) options.push([`spot-${id}`, t('e.spotHead', { n: id })]);
+    }
+    return options;
+  }
+
+  private chooseRule(choice: string): void {
+    if (!this.ruleOptions().some(([key]) => key === choice)) return;
+    const r = this.rules;
+    if (r instanceof NineBallRules) {
+      if (choice === 'rules.return') {
+        r.passBack();
+        if (this.practice) r.player = 0;
+        this.enterAim();
+      }
+      else r.pushing = choice === 'n.push';
+    } else if (r instanceof SnookerRules) {
+      if (choice === 's.claim') {
+        r.frames[r.player]++;
+        this.finishFrame(r.player);
+      } else if (choice === 's.replace' && this.previousStroke) {
+        const scores = [...r.scores] as [number,number];
+        const high = [...r.highBreak] as [number,number];
+        const count = this.fullBallAvailable ? r.repeatedMisses + 1 : 0;
+        restoreTable(this.previousStroke,this.sim,r);
+        r.scores = scores; r.highBreak = high; r.currentBreak = 0;
+        r.repeatedMisses = count;
+        r.freeBall = false;
+        r.nominated = -1;
+        r.mayReturn = r.replaceOffered = false;
+        this.resetAI();
+        this.enterAim();
+        if (count >= 2) this.hud.banner(t('s.twoMisses'),'','foul',4);
+      } else if (choice === 'rules.return') {
+        r.player = this.practice ? 0 : 1 - r.player;
+        r.mayReturn = r.replaceOffered = r.freeBall = r.blackChoice = false;
+        r.repeatedMisses = 0; r.nominated = -1;
+        this.resetAI();
+        if (r.fromHand) this.enterPlacing();
+        else this.enterAim();
+      } else r.nominated = choice === 's.noFree' ? -1 : Number(choice);
+    } else if (r instanceof EightBallRules) {
+      if (choice.startsWith('spot-')) {
+        r.respot(this.sim, Number(choice.slice(5)));
+        r.breakCuePosition = null;
+      } else if (choice === 'e.acceptPosition' && r.breakCuePosition) {
+        this.sim.place(0, r.breakCuePosition.x, r.breakCuePosition.z);
+        r.behindHead = false;
+        this.canMoveCue = false;
+        r.breakCuePosition = null;
+        this.enterAim();
+      } else {
+        const breaker = choice === 'e.rebreakOther' ? 1 - r.player : r.player;
+        this.newFrame();
+        r.player = this.practice ? 0 : breaker;
+        r.warnedBreak = choice === 'e.rebreakOther';
+        if (r.warnedBreak) this.hud.banner(t('e.warnWeak'),'','foul',4);
+      }
+    }
+    this.predDirty = true;
+    this.predictor.reset();
+    this.guideVersion = -1;
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
   private onAction(a: HudAction): void {
     this.audio.ui();
     switch (a) {
+      case 'placeBreak':
+        if (this.canMoveCue && this.humanCanAim) this.enterPlacing();
+        break;
       case 'top':
+        if (this.state === 'opening') this.finishOpening();
         this.topView = !this.topView;
         break;
       case 'mute':
@@ -710,7 +789,7 @@ export class Game {
         if (a === 'setMarks') s.clothMarks = !s.clothMarks;
         if (a === 'setQuality') s.quality = s.quality === 'auto' ? 'high' : s.quality === 'high' ? 'low' : 'auto';
         saveSettings(s);
-        this.post.setQuality(s.quality, this.mobile);
+        if (a === 'setQuality') this.post.setQuality(s.quality, this.mobile);
         this.marks.mesh.visible = s.clothMarks;
         this.guideVersion = -1;
         this.showSettings();
@@ -720,6 +799,10 @@ export class Game {
         this.rerenderMenu();
         break;
       case 'nextFrame':
+        if (this.poolMatchOver) {
+          this.startGame(this.mode, this.practice, this.vsAI);
+          break;
+        }
         this.hud.hideOverlay();
         this.rules.frameNumber++;
         this.newFrame();
@@ -885,11 +968,15 @@ export class Game {
   // ------------------------------------------------------------------ states
   private enterPlacing(): void {
     this.state = 'placing';
+    this.canMoveCue = true;
     this.guide.hide();
     this.hud.setGuideTag(null);
     this.cue.group.visible = false;
-    this.placeValid = this.rules.canPlaceCue(this.sim, this.sim.balls[0].x, this.sim.balls[0].z);
-    if (!this.placeValid) {
+    const cue = this.sim.balls[0];
+    this.placeValid = this.rules.canPlaceCue(this.sim, cue.x, cue.z);
+    if (this.placeValid) {
+      this.sim.place(0, cue.x, cue.z);
+    } else {
       const R = this.spec.R;
       const { HL } = this.sim.table;
       const zone = this.rules.ballInHandZone();
@@ -904,7 +991,6 @@ export class Game {
         }
       }
     }
-    this.sim.balls[0].state = 'table';
   }
 
   private movePlacing(cx: number, cy: number): void {
@@ -927,8 +1013,8 @@ export class Game {
         x = bx + (dx / l) * dR;
         z = (z / l) * dR;
       }
-    } else if (this.poolBreak) {
-      x = Math.min(x, -HL / 2);
+    } else if (this.rules.ballInHandZone() === 'head') {
+      x = Math.min(x, -HL / 2 - 0.0001);
     }
     this.placeValid = this.rules.canPlaceCue(this.sim, x, z);
     if (this.placeValid) this.sim.place(0, x, z);
@@ -959,10 +1045,6 @@ export class Game {
       const b = this.sim.balls[best];
       this.yaw = Math.atan2(b.z - cb.z, b.x - cb.x);
     }
-    if (this.onEight && !this.aiTurn && !this.callHinted) {
-      this.callHinted = true;
-      this.hud.toast(t('call.hint'));
-    }
   }
 
   /** Charge released: strike if there is any power, else stand back up. */
@@ -981,38 +1063,53 @@ export class Game {
    */
   private fire(power: number, withPull: boolean, yaw = this.yaw): void {
     const params = this.strikeParams(power, yaw);
+    if (this.rules instanceof SnookerRules && this.rules.phase === 'colour' && this.rules.nominated < 0)
+      this.rules.nominated = this.rules.aimedColour(this.sim, params.dirX, params.dirZ);
+    // Start the final, exact-power camera prediction during the backswing.
+    // Until it arrives the camera uses the cue and the guide subjects.
+    const cb = this.sim.balls[0];
+    this.shotSubjects = [{ x: cb.x, z: cb.z }, ...(this.guideFocus?.pts ?? [])];
+    this.predictor.reset();
+    if (this.predictor.usingWorker) this.predictor.request(this.mode, this.sim, params);
     const pulled = 0.012 + power * PULL_M;
     this.stroke = withPull
       ? { t: 0, phase: 'pull', gap: 0.012, from: pulled, params, power }
       : { t: 0, phase: 'thrust', gap: pulled, from: pulled, params, power };
-    // the 8 must be called: an uncalled shot takes the pocket the guide shows it going in
-    if (this.onEight) {
-      if (this.callPocket < 0 && this.guideView?.potBall === 8) this.callPocket = this.guideView.potPocket;
-      (this.rules as EightBallRules).called = this.callPocket;
-    }
+    this.canMoveCue = false;
     this.state = 'stroke';
     this.guide.hide();
     this.hud.setGuideTag(null);
-    this.hud.setCallTag(null);
     this.table.pocketMarkers.forEach((m) => ((m.material as THREE.MeshBasicMaterial).opacity = 0));
     this.hud.setPowerVisible(false);
   }
 
   private executeStrike(params: StrikeParams, power: number): void {
-    if (this.practice) this.undoSnap = captureTable(this.mode, this.sim, this.rules);
+    if (this.practice || this.mode === 'snooker') this.previousStroke = captureTable(this.mode, this.sim, this.rules);
+    if (this.practice) this.undoSnap = this.previousStroke;
+    if (this.rules instanceof SnookerRules) {
+      const rules = this.rules;
+      const cue = this.sim.balls[0], diameter = this.spec.R * 2;
+      this.fullBallAvailable = this.sim.balls.some(b => {
+        if (b.state !== 'table' || !rules.on(b.id)) return false;
+        const dx = b.x - cue.x, dz = b.z - cue.z, length = Math.hypot(dx,dz);
+        return this.sim.balls.every(o => {
+          if (!o.id || o.id === b.id || o.state !== 'table' || (rules.phase === 'red' && rules.on(o.id))) return true;
+          const along = ((o.x-cue.x)*dx + (o.z-cue.z)*dz) / length;
+          return along <= 0 || along >= length || Math.abs((o.x-cue.x)*dz - (o.z-cue.z)*dx) >= diameter*length;
+        });
+      });
+      if (this.rules.mayReturn) this.rules.repeatedMisses = 0;
+    }
     this.shotStartEvent = this.sim.events.length;
     this.recEvent = this.sim.events.length;
     const cb = this.sim.balls[0];
     this.strikeOrigin = { x: cb.x, z: cb.z };
     this.shot.begin(this.sim);
-    this.rig.frameShot(predictShot(this.sim, params, 8), this.sim.table, this.spec.R, params.dirX, params.dirZ);
+    this.rig.frameShot({ paths: new Map(), firstHit: null }, this.sim.table, this.spec.R, params.dirX, params.dirZ, this.shotSubjects);
     this.recorder.begin(this.sim.time, this.balls.snapshot(this.sim), params.dirX, params.dirZ);
     if (this.settings.clothMarks) this.marks.chalk(cb.x, cb.z, params.dirX, params.dirZ, power);
     const r = this.sim.strike(params, Math.random);
-    this.jumped = cb.vy > 0;
     this.audio.cueTip(params.cueSpeed, Math.hypot(params.side, params.height), r.miscue, this.strikeOrigin.x);
-    // impact feel: a beat of hit-stop and a camera kick that scale with the stroke
-    this.hitStop = 0.018 + 0.05 * power * power;
     this.rig.kick(power);
     this.haptic(20 + power * 50);
     if (r.miscue) this.hud.banner(t('b.miscue'), t('b.miscueSub'), 'foul', 2);
@@ -1020,7 +1117,6 @@ export class Game {
     this.slowBudget = this.settings.slowmo ? 1.1 : 0;
     this.timeScale = 1;
     this.slowFocus = null;
-    this.predictor.reset();
     this.guideView = null;
   }
 
@@ -1046,9 +1142,8 @@ export class Game {
     for (const id of outcome.respot) this.rules.respot(this.sim, id);
     this.rules.sync(this.sim);
     if (this.practice) this.rules.player = 0;
-    if (this.rules.player !== shooter) this.setSpin(0, 0);
+    this.setSpin(0, 0);
     this.elevUser = 0;
-    this.resetCall();
     const kind = outcome.foul ? 'foul' : outcome.pointsScored > 0 ? 'good' : 'info';
     this.hud.banner(outcome.message, outcome.detail, kind, 2.4);
     if (outcome.foul) {
@@ -1074,44 +1169,50 @@ export class Game {
     if (this.sim.events.length > 5000) this.sim.events = [];
     this.shotStartEvent = this.sim.events.length;
     if (outcome.frameOver) {
-      this.state = 'frameover';
-      const w = outcome.winner;
-      this.potStreak = 0;
-      const lost = this.vsAI && w === 1;
-      setTimeout(() => {
-        const snooker = this.mode === 'snooker';
-        if (!lost) {
-          this.audio.fanfare();
-          this.audio.applause(0.85);
-        } else this.audio.whoosh();
-        this.lastVictory = {
-          title: t('over.wins', { p: this.rules.nameOf(w) }),
-          eyebrow: t(lost ? 'v.lost' : 'v.won'),
-          lost,
-          names: [this.rules.nameOf(0), this.rules.nameOf(1)],
-          winner: w,
-          big: snooker ? [this.rules.scores[0], this.rules.scores[1]] : [this.rules.frames[0], this.rules.frames[1]],
-          bigLabel: t(snooker ? 'v.frameScore' : 'v.match'),
-          stats: snooker
-            ? [
-                [t('v.match'), `${this.rules.frames[0]} – ${this.rules.frames[1]}`],
-                [t('v.high'), `${Math.max(this.rules.highBreak[0], this.rules.highBreak[1])}`],
-              ]
-            : [[t('v.rack'), String(this.rules.frameNumber)]],
-          next: t(snooker ? 'over.next' : 'over.nextRack'),
-          menu: t('over.menu'),
-          replay: this.recorder.last ? t('over.replay') : undefined,
-        };
-        if (this.state === 'frameover') this.hud.victory(this.lastVictory);
-      }, 1100);
+      this.finishFrame(outcome.winner);
       return;
     }
     if (this.sim.balls[0].state !== 'table' || outcome.ballInHand !== 'none') {
-      this.sim.balls[0].state = 'table';
       this.enterPlacing();
     } else {
       this.enterAim();
     }
+  }
+
+  private get poolMatchOver(): boolean {
+    return this.mode !== 'snooker' && Math.max(...this.rules.frames) >= 5;
+  }
+
+  private finishFrame(w: number): void {
+    this.state = 'frameover';
+    this.potStreak = 0;
+    const lost = this.vsAI && w === 1;
+    setTimeout(() => {
+      const snooker = this.mode === 'snooker';
+      if (!lost) {
+        this.audio.fanfare();
+        this.audio.applause(0.85);
+      } else this.audio.whoosh();
+      this.lastVictory = {
+        title: t(this.poolMatchOver ? 'over.matchWin' : 'over.wins', { p: this.rules.nameOf(w) }),
+        eyebrow: t(lost ? 'v.lost' : 'v.won'),
+        lost,
+        names: [this.rules.nameOf(0), this.rules.nameOf(1)],
+        winner: w,
+        big: snooker ? [this.rules.scores[0], this.rules.scores[1]] : [this.rules.frames[0], this.rules.frames[1]],
+        bigLabel: t(snooker ? 'v.frameScore' : 'v.match'),
+        stats: snooker
+          ? [
+              [t('v.match'), `${this.rules.frames[0]} – ${this.rules.frames[1]}`],
+              [t('v.high'), `${Math.max(this.rules.highBreak[0], this.rules.highBreak[1])}`],
+            ]
+          : [[t('v.rack'), String(this.rules.frameNumber)]],
+        next: t(this.poolMatchOver ? 'over.nextMatch' : snooker ? 'over.next' : 'over.nextRack'),
+        menu: t('over.menu'),
+        replay: this.recorder.last ? t('over.replay') : undefined,
+      };
+      if (this.state === 'frameover') this.hud.victory(this.lastVictory);
+    }, 1100);
   }
 
   // ------------------------------------------------------------------ replay
@@ -1130,7 +1231,6 @@ export class Game {
     this.cue.group.visible = false;
     this.guide.hide();
     this.hud.setGuideTag(null);
-    this.hud.setCallTag(null);
     this.table.pocketMarkers.forEach((m) => ((m.material as THREE.MeshBasicMaterial).opacity = 0));
     this.hud.setReplay(0);
   }
@@ -1185,12 +1285,12 @@ export class Game {
 
   /** The table was rearranged (undo, load, free placement): back to aiming from the new position. */
   private afterTableChange(): void {
+    this.canMoveCue = false;
     this.rules.player = 0;
+    this.previousStroke = null;
     this.balls.sync(this.sim);
-    this.resetCall();
     this.resetAI();
     if (this.sim.balls[0].state !== 'table') {
-      this.sim.balls[0].state = 'table';
       this.enterPlacing();
     } else this.enterAim();
   }
@@ -1202,7 +1302,6 @@ export class Game {
     this.cue.group.visible = false;
     this.guide.hide();
     this.hud.setGuideTag(null);
-    this.hud.setCallTag(null);
     this.table.pocketMarkers.forEach((m) => ((m.material as THREE.MeshBasicMaterial).opacity = 0));
     this.hud.banner(t('pr.arrange'), t('pr.arrangeSub'), 'info', 3);
   }
@@ -1241,64 +1340,16 @@ export class Game {
     if (this.sim.isFree(x, z, this.dragBall)) this.sim.place(this.dragBall, x, z);
   }
 
-  // ------------------------------------------------------------------ 8-ball call
-  private resetCall(): void {
-    this.callPocket = -1;
-    this.callManual = false;
-    this.callHinted = false;
-    if (this.rules instanceof EightBallRules) this.rules.called = -1;
-  }
-
-  private tryCallPocket(cx: number, cy: number): void {
-    const p = this.pick(cx, cy);
-    if (!p) return;
-    for (const pk of this.sim.table.pockets) {
-      if (Math.hypot(pk.x - p.x, pk.z - p.z) < pk.r * 2.2) {
-        this.callPocket = pk.id;
-        this.callManual = true;
-        this.hud.toast(t('call.tag', { p: t(`pocket.${pk.id}`) }));
-        return;
-      }
-    }
-  }
-
-  /** Show the called pocket: gold glow on the pocket and a tag beside it. */
-  private showCall(): void {
-    if (!this.onEight || this.state !== 'aim' || this.aiTask) {
-      this.hud.setCallTag(null);
-      return;
-    }
-    // until the player chooses, the call follows the pocket the guide shows the 8 going in
-    if (!this.callManual) this.callPocket = this.guideView?.potBall === 8 ? this.guideView.potPocket : -1;
-    if (this.callPocket < 0) {
-      this.hud.setCallTag(null);
-      return;
-    }
-    const pk = this.sim.table.pockets[this.callPocket];
-    const lit = this.guideView?.pockets.some(([id]) => id === pk.id);
-    if (!lit) {
-      const mat = this.table.pocketMarkers[pk.id]?.material as THREE.MeshBasicMaterial | undefined;
-      if (mat) {
-        mat.color.setHex(0xe0b867);
-        mat.opacity = 0.85;
-      }
-    }
-    const sp = this.toScreen(pk.x, 0, pk.z);
-    this.hud.setCallTag({ x: sp.x, y: sp.y, text: t('call.tag', { p: t(`pocket.${pk.id}`) }) });
-  }
-
   // ------------------------------------------------------------------ aim guide
   /** Ask for a fresh prediction when the aim changed; draw the guide when one lands. */
   private updateGuide(): void {
     const level = this.settings.guideLevel;
-    if (level === 'off') {
+    if (level === 'off' || this.state === 'opening') {
       this.table.pocketMarkers.forEach((m) => ((m.material as THREE.MeshBasicMaterial).opacity = 0));
       this.guide.hide();
       this.hud.setGuideTag(null);
-      this.guideFocus = null;
-      this.guideView = null;
-      // the 8-ball call still needs to know where the shot goes
-      if (!this.onEight) return;
+      this.guideFocus = this.guideView = null;
+      return;
     }
     const now = performance.now();
     if (this.predDirty && now - this.predTime > 30) {
@@ -1310,28 +1361,46 @@ export class Game {
     const pred = this.predictor.latest;
     if (pred && this.predictor.version !== this.guideVersion) {
       this.guideVersion = this.predictor.version;
-      const view = buildGuide(this.sim, this.rules, pred, level === 'off' ? 'full' : level);
-      this.guideView = view;
-      if (level !== 'off') {
-        this.table.pocketMarkers.forEach((m) => ((m.material as THREE.MeshBasicMaterial).opacity = 0));
-        const R = this.spec.R;
-        if (view.ghost) this.guide.setGhost(true, view.ghost.x, R, view.ghost.z, view.ghost.color);
-        else this.guide.setGhost(false);
-        if (view.contact) this.guide.setContact(true, view.contact.x, R, view.contact.z, view.contact.color);
-        else this.guide.setContact(false);
-        for (const [id, color] of view.pockets) {
-          const mat = this.table.pocketMarkers[id]?.material as THREE.MeshBasicMaterial | undefined;
-          if (!mat) continue;
-          mat.color.setHex(color);
-          mat.opacity = 0.9;
+      const view = buildGuide(this.sim, this.rules, pred, level);
+      if (level === 'full' && view.tag) {
+        const result = this.sim.clone();
+        for (const [id, b] of pred.final) {
+          result.balls[id].x = b.x;
+          result.balls[id].z = b.z;
+          result.balls[id].state = b.state === 'table' ? 'table' : 'pocketed';
         }
-        this.guide.setMarkers(view.markers);
-        this.guide.setLines(view.lines);
-        this.guideFocus = view.focus;
+        const rules = this.cloneRules();
+        if (rules instanceof SnookerRules && rules.phase === 'colour' && rules.nominated < 0)
+          rules.nominated = rules.aimedColour(this.sim, Math.cos(this.yaw), Math.sin(this.yaw));
+        const pushing = rules instanceof NineBallRules && rules.pushing;
+        const outcome = rules.evaluate(result, summarise(pred.events));
+        if (outcome.foul) {
+          view.tag = { ...view.tag, kind: 'foul', text: outcome.detail || outcome.message };
+          for (const marker of view.pockets) marker[1] = 0xff5a4f;
+          for (const line of view.lines) if (line.color === 0x5cf2a0) line.color = 0xff5a4f;
+        } else if (pushing || view.tag.kind === 'foul') {
+          view.tag = { ...view.tag, kind: 'info', text: pushing ? t('n.push') : outcome.message };
+        }
       }
+      this.guideView = view;
+      this.guideFocus = view.focus;
+      this.table.pocketMarkers.forEach((m) => ((m.material as THREE.MeshBasicMaterial).opacity = 0));
+      const R = this.spec.R;
+      if (view.ghost) this.guide.setGhost(true, view.ghost.x, R, view.ghost.z, view.ghost.color);
+      else this.guide.setGhost(false);
+      if (view.contact) this.guide.setContact(true, view.contact.x, R, view.contact.z, view.contact.color);
+      else this.guide.setContact(false);
+      for (const [id, color] of view.pockets) {
+        const mat = this.table.pocketMarkers[id]?.material as THREE.MeshBasicMaterial | undefined;
+        if (!mat) continue;
+        mat.color.setHex(color);
+        mat.opacity = 0.9;
+      }
+      this.guide.setMarkers(view.markers);
+      this.guide.setLines(view.lines);
     }
     // the tag follows the camera every frame
-    const tag = level !== 'off' ? this.guideView?.tag : null;
+    const tag = this.guideView?.tag;
     if (tag) {
       const sp = this.toScreen(tag.x, this.spec.R * 2, tag.z);
       this.hud.setGuideTag({ x: sp.x, y: sp.y, text: tag.text, kind: tag.kind });
@@ -1341,13 +1410,18 @@ export class Game {
   // ------------------------------------------------------------------ loop
   private frame(): void {
     const now = performance.now();
-    const dt = Math.min(0.05, (now - this.lastFrame) / 1000);
+    const elapsed = (now - this.lastFrame) / 1000;
+    const dt = Math.min(0.05, elapsed);
     this.lastFrame = now;
     this.hud.tick(dt);
     this.potFX.update(dt);
+    if (this.state === 'opening' && !document.hidden) {
+      this.openingElapsed += Math.min(elapsed, 0.2);
+      if (this.openingElapsed >= 3.2) this.finishOpening();
+    }
     if (this.aiTurn) this.tickAI(dt);
 
-    if (this.state === 'aim' || this.state === 'charge') {
+    if (this.state === 'opening' || this.state === 'aim' || this.state === 'charge') {
       if (this.state === 'charge' && this.chargeKey) {
         this.chargeT += dt;
         this.power = Math.min(1, this.chargeT / 1.6);
@@ -1360,16 +1434,15 @@ export class Game {
       }
       if (!this.aiTask) this.updateGuide();
       else this.hud.setGuideTag(null);
-      this.showCall();
       const cb = this.sim.balls[0];
       const d = this.dir;
       const gap = this.state === 'charge' ? 0.012 + this.power * PULL_M : 0.014 + Math.sin(now / 480) * 0.003;
       this.cue.pose(new THREE.Vector3(cb.x, cb.y, cb.z), this.spec.R, d.x, d.z, this.spinSide, this.spinHeight, this.elevation * DEG, gap);
-      this.cue.group.visible = true;
+      this.cue.group.visible = this.state !== 'opening' || this.openingElapsed > 2.1;
       this.hud.setPowerVisible(this.state === 'charge');
       if (this.state === 'charge') this.hud.setPower(this.power, cueSpeedFromPower(this.spec, this.power));
       const e = this.elevation;
-      this.hud.setElevation(this.aiTurn ? 0 : this.elevUser, this.elevMin, t(e < 12 ? 'hud.elevFlat' : e < 45 ? 'hud.jump' : 'hud.masse'));
+      this.hud.setElevation(this.aiTurn ? 0 : this.elevUser, this.elevMin, t(e < 12 ? 'hud.elevFlat' : e >= 35 && Math.abs(this.spinSide) >= 0.12 ? 'hud.masse' : 'hud.raised'));
     } else if (this.state === 'stroke' && this.stroke) {
       this.hud.setGuideTag(null);
       this.updateStroke(dt);
@@ -1377,15 +1450,16 @@ export class Game {
       let roll = 0;
       for (const b of this.sim.balls) if (b.state === 'table' && b.moving) roll += b.speed;
       this.audio.setRoll(roll * this.timeScale);
-      if (this.hitStop > 0) {
-        this.hitStop -= dt;
-      } else {
-        const before = this.sim.events.length;
-        this.updateSlowmo(dt);
-        this.sim.advance(dt * this.timeScale);
-        this.handleEvents(before);
-        this.recordFrame();
+      if (this.predictor.latest && this.stroke) {
+        const { dirX, dirZ } = this.stroke.params;
+        this.rig.frameShot(this.predictor.latest, this.sim.table, this.spec.R, dirX, dirZ, this.shotSubjects);
+        this.predictor.reset();
       }
+      const before = this.sim.events.length;
+      this.updateSlowmo(dt);
+      this.sim.advance(dt * this.timeScale);
+      this.handleEvents(before, dt);
+      this.recordFrame();
       if (this.cueFade > 0) {
         this.cueFade -= dt * 2.4;
         this.cue.group.visible = this.cueFade > 0;
@@ -1419,8 +1493,12 @@ export class Game {
       t(this.mode === 'snooker' ? 'menu.snookerTitle' : this.mode === 'eightball' ? 'menu.eightball' : 'menu.nineballTitle'),
       `${t(this.mode === 'snooker' ? 'b.frame' : 'b.rack', { n: this.rules.frameNumber })} · ${t(this.practice ? 'practice' : this.vsAI ? 'menu.vsAI' : 'menu.twoP')}`,
     );
+    const zone = this.rules.ballInHandZone();
+    this.hud.setRuleOptions(this.ruleOptions(), t(zone === 'head' ? 'rules.headHand' : zone === 'D' ? 's.inHandD' : 'hud.bih'));
     this.hud.setFlags({
       muted: this.audio.muted,
+      opening: this.state === 'opening',
+      placeBreak: this.canMoveCue && this.humanCanAim,
       top: this.topView,
       ballInHand: this.state === 'placing' && !this.aiTurn,
       running: this.state === 'running' || this.state === 'stroke',
@@ -1431,6 +1509,7 @@ export class Game {
     });
 
     const cb = this.sim.balls[0];
+    const movingTarget = this.sim.balls[this.shot.firstHit];
     const tilt = this.rig.update(dt, {
       state: this.state,
       topView: this.topView,
@@ -1443,12 +1522,28 @@ export class Game {
       distRange: this.camDistRange(),
       elevMin: this.elevation * DEG,
       tableOuter: { x: this.table.outerX, z: this.table.outerZ },
+      displayBounds: this.arena.displayBounds,
+      openingProgress: THREE.MathUtils.smootherstep(this.openingElapsed, 0.85, 3.2),
       placeX: this.mode === 'snooker' ? -this.sim.table.HL + this.spec.baulkFromBottom : -this.sim.table.HL / 2,
       slowFocus: this.slowFocus,
       guideFocus: this.guideFocus,
+      movingTarget: movingTarget?.state === 'table' ? movingTarget : undefined,
       replay: this.replay ? { t: this.replay.progress, focus: this.replay.focus() } : undefined,
     });
     this.post.setTiltShift(tilt);
+    // The light and cabinet are fixed. Camera motion alone never invalidates the shadow map.
+    const shadowMoving = ['running', 'stroke', 'charge', 'placing', 'arrange', 'replay'].includes(this.state);
+    if (this.state !== this.shadowState || (now - this.shadowTime >= 32 &&
+        (shadowMoving || this.yaw !== this.shadowYaw || this.spinSide !== this.shadowSide ||
+         this.elevation !== this.shadowElevation || this.spinHeight !== this.shadowHeight))) {
+      this.renderer.shadowMap.needsUpdate = true;
+      this.shadowState = this.state;
+      this.shadowTime = now;
+      this.shadowYaw = this.yaw;
+      this.shadowSide = this.spinSide;
+      this.shadowHeight = this.spinHeight;
+      this.shadowElevation = this.elevation;
+    }
     this.post.render();
   }
 
@@ -1503,9 +1598,12 @@ export class Game {
   private potFlair(id: number, pocket: number): void {
     const pk = this.sim.table.pockets[pocket];
     const kind = this.shot.pot(this.sim, id, pocket);
-    const flair = kind ? t(`fl.${kind}`, { n: this.shot.pots }) : this.jumped && this.shot.firstHit === id ? t('fl.jump') : '';
+    const flair = kind ? t(`fl.${kind}`, { n: this.shot.pots }) : this.shot.clearedBeforeContact && this.shot.firstHit === id ? t('fl.jump') : '';
     const strength = flair ? 1 : 0.45;
-    const legal = this.shot.firstHit >= 0 && this.rules.isLegalFirst(this.shot.firstHit);
+    const r = this.rules;
+    const legal = this.shot.firstHit >= 0 && r.isLegalFirst(this.shot.firstHit) &&
+      !(r instanceof EightBallRules && id === 8 && (r.breakShot || !r.isLegalFirst(8))) &&
+      !(r instanceof NineBallRules && r.pushing);
     this.potFX.pot(pk.x, pk.z, pk.r, strength, legal ? 0xffe0a0 : 0xff8a7a);
     if (flair && legal) {
       this.hud.flair(flair);
@@ -1514,7 +1612,7 @@ export class Game {
     }
   }
 
-  private handleEvents(from: number): void {
+  private handleEvents(from: number, dt: number): void {
     const evs = this.sim.events;
     for (let i = from; i < evs.length; i++) {
       const e = evs[i];
@@ -1531,7 +1629,7 @@ export class Game {
           this.potFlair(e.id, e.pocket);
           const info = this.rules.balls.find((b) => b.id === e.id);
           const sp = this.toScreen(pk.x, this.spec.R * 2, pk.z);
-          if (info) this.hud.potPop(sp.x, sp.y, info.color, info.number ?? null, this.mode === 'snooker' && info.value > 0 ? `+${info.value}` : '', !!info.stripe);
+          if (info) this.hud.potPop(sp.x, sp.y, info.color, info.number ?? null, '', !!info.stripe);
         } else {
           const sp = this.toScreen(pk.x, this.spec.R * 2, pk.z);
           this.hud.potPop(sp.x, sp.y, '#f3efe4', null, '', false, true);
@@ -1541,7 +1639,7 @@ export class Game {
     // follow-through of the cue after contact
     if (this.stroke && this.stroke.phase === 'follow') {
       const s = this.stroke;
-      s.t += 1 / 60;
+      s.t += dt;
       const p = s.params;
       const follow = Math.min(0.06 + s.power * 0.06, s.t * p.cueSpeed * 0.6);
       const R = this.spec.R;
@@ -1595,21 +1693,18 @@ export class Game {
     if (this.aiTask) {
       const t0 = performance.now();
       let res = this.aiTask.next();
-      while (!res.done && performance.now() - t0 < 9) res = this.aiTask.next();
+      while (!res.done && performance.now() - t0 < 4) res = this.aiTask.next();
       if (!res.done) return;
       const plan = res.value;
       this.aiTask = null;
       this.aiPlan = plan;
       if (plan.place) this.sim.place(0, plan.place.x, plan.place.z);
       if (this.state === 'placing') this.enterAim();
+      if (this.rules instanceof SnookerRules && this.rules.phase === 'colour' && plan.target >= 16)
+        this.rules.nominated = plan.target;
       this.setSpin(plan.side, plan.height);
       this.aiYaw0 = this.yaw;
       this.aiT = 0;
-      // the computer calls the pocket it is aiming the 8 at
-      if (this.onEight) {
-        this.callPocket = plan.kind === 'pot' && plan.target === 8 ? plan.pocket : -1;
-        this.callManual = true;
-      }
       this.hud.setAIBadge(
         plan.kind === 'pot'
           ? t('ai.pot', { b: ballName(this.rules.balls[plan.target]), p: t(`pocket.${plan.pocket}`) })
@@ -1666,7 +1761,6 @@ export class Game {
       target: this.rules.targetLabel(),
       vsAI: this.vsAI,
       ai: this.aiTask ? 'thinking' : this.aiPlan ? 'aiming' : null,
-      call: this.callPocket,
       worker: this.predictor.usingWorker,
     };
   }

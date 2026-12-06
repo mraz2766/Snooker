@@ -30,6 +30,13 @@ export interface Prediction {
  * (no miscue randomness). Used for the aim guide and for pot / miss analysis.
  */
 export function predictShot(sim: Simulator, params: StrikeParams, maxTime = 14): Prediction {
+  const task = predictInSlices(sim, params, maxTime);
+  let next = task.next();
+  while (!next.done) next = task.next();
+  return next.value;
+}
+
+export function* predictInSlices(sim: Simulator, params: StrikeParams, maxTime: number): Generator<void, Prediction> {
   const s = sim.clone();
   s.events = [];
   s.time = 0;
@@ -71,6 +78,7 @@ export function predictShot(sim: Simulator, params: StrikeParams, maxTime = 14):
   const frame = 1 / 240;
   let t = 0;
   let steps = 0;
+  let frames = 0;
   while (!s.settled && t < maxTime && steps < 60000) {
     steps += s.advance(frame, 4000);
     t += frame;
@@ -78,14 +86,12 @@ export function predictShot(sim: Simulator, params: StrikeParams, maxTime = 14):
       if (b.moving && b.state === 'table') push(b.id, false);
       else if (b.state === 'falling' && paths.has(b.id)) push(b.id, false);
     }
+    if (++frames % 12 === 0) yield;
   }
   for (const p of paths.values()) push(p.id, true);
   let firstHitEvent: Extract<SimEvent, { type: 'ball' }> | null = null;
   for (const e of s.events) {
-    if (e.type === 'ball' && (e.a === 0 || e.b === 0)) {
-      firstHitEvent = e;
-      break;
-    }
+    if (e.type === 'ball' && (e.a === 0 || e.b === 0) && (!firstHitEvent || e.t < firstHitEvent.t)) firstHitEvent = e;
   }
   const firstHit = firstHitEvent ? (firstHitEvent.a === 0 ? firstHitEvent.b : firstHitEvent.a) : null;
   const potted: { id: number; pocket: number }[] = [];
